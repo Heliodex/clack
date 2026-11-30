@@ -336,8 +336,8 @@ func (a *App) ApplyCoreEvent(ev core.Event) {
 // OpenQuickSwitcher opens the conversation jumper.
 func (a *App) OpenQuickSwitcher() { a.openSwitcher() }
 
-// OpenSearch opens the main search popover with the top-nav query.
-func (a *App) OpenSearch() { a.openSearch(a.searchQuery) }
+// ToggleSearch toggles the main search popover with the top-nav query.
+func (a *App) ToggleSearch() { a.toggleSearch(a.searchQuery) }
 
 // activeRail maps the current route to a rail tab.
 func (a *App) activeRail() string {

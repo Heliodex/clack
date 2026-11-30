@@ -31,7 +31,7 @@ type cmdKHost struct {
 	searches int
 }
 
-func (h *cmdKHost) OpenSearch() { h.searches++ }
+func (h *cmdKHost) ToggleSearch() { h.searches++ }
 
 func (h *cmdKHost) coachmarks() int {
 	n := 0

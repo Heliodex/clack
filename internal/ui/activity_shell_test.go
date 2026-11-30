@@ -277,12 +277,12 @@ func TestActivityGlobalShortcutsLikeSlack(t *testing.T) {
 	if pill := e.a.searchPill; sp.Rect().Min.X != pill.Min.X-8 || sp.Rect().Max.X != pill.Max.X+8 {
 		t.Errorf("⌘K popover rect %v, want top-nav search pill %v", sp.Rect(), pill)
 	}
-	e.key(key.NameEscape, 0)
+	e.key("K", key.ModShortcut)
 	if len(e.a.overlays) != n {
-		t.Fatalf("Esc left %d overlays", len(e.a.overlays))
+		t.Fatalf("second ⌘K left %d overlays, want %d", len(e.a.overlays), n)
 	}
 	if !e.a.secondary.open() {
-		t.Error("the first Esc closed the item too")
+		t.Error("second ⌘K closed the item beside the inbox")
 	}
 	e.key("G", key.ModShortcut)
 	if len(e.a.overlays) != n+1 {

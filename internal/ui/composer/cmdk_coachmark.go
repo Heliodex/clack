@@ -77,8 +77,8 @@ func (c *Composer) cmdKSelected() {
 		c.cmdK = &cmdKCoachmark{c: c}
 		c.h.ShowOverlay(c.cmdK)
 	}
-	if s, ok := c.h.(interface{ OpenSearch() }); ok {
-		s.OpenSearch()
+	if s, ok := c.h.(interface{ ToggleSearch() }); ok {
+		s.ToggleSearch()
 	}
 	c.h.Invalidate()
 }
