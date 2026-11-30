@@ -663,7 +663,7 @@ func BenchmarkEmojiSearch(b *testing.B) {
 	}
 }
 
-// BenchmarkQuickSwitcher opens Ctrl+K and types a query; one op is open,
+// BenchmarkQuickSwitcher opens Mod+T and types a query; one op is open,
 // four keystrokes with their frames, and Escape.
 func BenchmarkQuickSwitcher(b *testing.B) {
 	e := newPerfEnv(b, true)
@@ -675,7 +675,7 @@ func BenchmarkQuickSwitcher(b *testing.B) {
 	defer done()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		e.key("K", key.ModShortcut)
+		e.key("T", key.ModShortcut)
 		e.frame()
 		e.frame()
 		for _, c := range "hack" {
@@ -771,7 +771,7 @@ func BenchmarkSessionMemory(b *testing.B) {
 		e.a.OpenEmojiPicker(image.Pt(700, 700), func(string) {})
 		e.settle(200 * time.Millisecond)
 		e.key(key.NameEscape, 0)
-		e.key("K", key.ModShortcut)
+		e.key("T", key.ModShortcut)
 		e.settle(100 * time.Millisecond)
 		e.key(key.NameEscape, 0)
 		e.settle(2 * time.Second) // idle
