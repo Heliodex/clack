@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"log"
 	"net/url"
 	"slices"
 	"sort"
@@ -287,7 +288,8 @@ type srCard struct {
 	laid               srRichParts  // their last frame's layout
 	expanded           bool
 	click, more, chip  widget.Clickable
-	hov                bool // hovered, last frame: its background and hover bar
+	time               TimeLink // the result's time: its permalink's link (time_link.go)
+	hov                bool     // hovered, last frame: its background and hover bar
 	toks               []srTok
 	tokW               int
 	tokExp             bool
@@ -382,12 +384,15 @@ type SearchView struct {
 	countQ  string
 
 	msgs  []core.Message
-	cards []srCard
-	convs map[string]core.ConvRef
-	total int
-	page  int
-	pages int
-	store srStoreRows // the page's rows as plugins present the store (search_store.go)
+	cards []*srCard // one per result of the page (search in channel shares them, search_channel.go)
+	// noStore: these results aren't the search store's (search in
+	// channel's own cards: Slack keeps them in searchInChannel's slice)
+	noStore bool
+	convs   map[string]core.ConvRef
+	total   int
+	page    int
+	pages   int
+	store   srStoreRows // the page's rows as plugins present the store (search_store.go)
 
 	fromSugg []core.FilterSuggestion // filter_suggestions.from (With people)
 
@@ -760,7 +765,7 @@ func (v *SearchView) addMessages(res core.SearchResult, page int) {
 		name, av := srAuthor(v.h, m)
 		runs := srBodyRuns(v.h, m)
 		dense := srDenseOf(m)
-		v.cards = append(v.cards, srCard{
+		v.cards = append(v.cards, &srCard{
 			name: name, avatar: av, when: dayTime(tsTime(m.TS), now),
 			where: srWhereOf(v.h, v.convs, m),
 			flat:  srRunSegs(runs, terms, true),
@@ -1002,7 +1007,7 @@ func (v *SearchView) sortMenu(gtx layout.Context) {
 				run(v.h, func(ctx context.Context) (struct{}, error) { return struct{}{}, c.SetPref(ctx, "search_sort", pref) },
 					func(_ struct{}, err error) {
 						if err != nil {
-							v.h.Toast("Couldn't save that preference: " + errText(err))
+							log.Printf("popups: users.prefs.set: %v", err) // setUserPrefByApi: optimistic, nothing on screen when it fails
 						}
 					})
 			}
@@ -1131,49 +1136,55 @@ func (v *SearchView) handle(gtx layout.Context) {
 			}
 		}
 	case srTabMessages, srTabDMs:
-		for i := range v.cards {
-			c := &v.cards[i]
-			if c.rich.moreAtt.Clicked(gtx) { // the attachments' Show more expands the card too
-				c.expanded = true
-			}
-			if c.more.Clicked(gtx) {
-				c.expanded = !c.expanded
-			}
-			if c.reacts.Clicked(gtx) {
-				// onReactionsPillClick: the message, scrolled to its
-				// reactions
-				RecordRecentConversation(v.msgs[i].Channel)
-				openResult(v.h, v.msgs[i])
-			}
-			if c.atts.Clicked(gtx) {
-				v.srOpenAttachments(gtx, i)
-			}
-			if c.chip.Clicked(gtx) {
-				m := v.msgs[i]
-				ts := m.ThreadTS
-				if ts == "" {
-					ts = m.TS
-				}
-				RecordRecentConversation(m.Channel)
-				v.h.Navigate("c/" + m.Channel + "/t/" + ts)
-			}
-			// card body and "Open in home" both jump to the message
-			body, jump := c.click.Clicked(gtx), c.jump.Clicked(gtx)
-			if body || jump {
-				RecordRecentConversation(v.msgs[i].Channel)
-				openResult(v.h, v.msgs[i])
-			}
-			if c.fwd.Clicked(gtx) {
-				v.h.ShowOverlay(NewForwardModal(v.h, v.msgs[i]))
-			}
-			if c.kebab.Clicked(gtx) {
-				v.resultMenu(gtx, i)
-			}
-		}
+		v.cardEvents(gtx)
 	case srTabChannels:
 		v.handleChannels(gtx)
 	case srTabPeople:
 		v.handlePeople(gtx)
+	}
+}
+
+// cardEvents handles the message result cards' clicks (the results
+// page's, search in channel's).
+func (v *SearchView) cardEvents(gtx layout.Context) {
+	for i := range v.cards {
+		c := v.cards[i]
+		if c.rich.moreAtt.Clicked(gtx) { // the attachments' Show more expands the card too
+			c.expanded = true
+		}
+		if c.more.Clicked(gtx) {
+			c.expanded = !c.expanded
+		}
+		if c.reacts.Clicked(gtx) {
+			// onReactionsPillClick: the message, scrolled to its
+			// reactions
+			RecordRecentConversation(v.msgs[i].Channel)
+			openResult(v.h, v.msgs[i])
+		}
+		if c.atts.Clicked(gtx) {
+			v.srOpenAttachments(gtx, i)
+		}
+		if c.chip.Clicked(gtx) {
+			m := v.msgs[i]
+			ts := m.ThreadTS
+			if ts == "" {
+				ts = m.TS
+			}
+			RecordRecentConversation(m.Channel)
+			v.h.Navigate("c/" + m.Channel + "/t/" + ts)
+		}
+		// card body and "Open in home" both jump to the message
+		body, jump := c.click.Clicked(gtx), c.jump.Clicked(gtx)
+		if body || jump {
+			RecordRecentConversation(v.msgs[i].Channel)
+			openResult(v.h, v.msgs[i])
+		}
+		if c.fwd.Clicked(gtx) {
+			v.h.ShowOverlay(NewForwardModal(v.h, v.msgs[i]))
+		}
+		if c.kebab.Clicked(gtx) {
+			v.resultMenu(gtx, i)
+		}
 	}
 }
 
@@ -1770,7 +1781,7 @@ func (a srCardArgs) layoutListItem(gtx layout.Context, p slackc.Props) layout.Di
 // Slack renders the card from it; the card's own text again when it's
 // gone. Parsed once per change.
 func (v *SearchView) overText(i int, over slackc.Props) {
-	c := &v.cards[i]
+	c := v.cards[i]
 	m := &v.msgs[i]
 	t, _ := over.Str("text")
 	if t == m.Text {
@@ -1814,7 +1825,7 @@ func (a srCardArgs) resultProps() slackc.Props {
 func (a srCardArgs) layoutResult(gtx layout.Context, p slackc.Props) layout.Dimensions {
 	v := a.v
 	m := &v.msgs[a.i]
-	c := &v.cards[a.i]
+	c := v.cards[a.i]
 	name, av := c.name, c.avatar
 	src := p
 	if src == nil {
@@ -1831,7 +1842,7 @@ func (a srCardArgs) layoutResult(gtx layout.Context, p slackc.Props) layout.Dime
 // unpatched), whose avatar slot it lays out.
 func (v *SearchView) cardNative(gtx layout.Context, th *theme.Theme, cl *Colors, i, w int, name, avURL string, rp slackc.Props) layout.Dimensions {
 	gtx.Constraints.Min = image.Point{}
-	c := &v.cards[i]
+	c := v.cards[i]
 	m := &v.msgs[i]
 	if srHiddenSender(v.h, m) {
 		return v.cardHidden(gtx, th, cl, i, w)
@@ -1889,7 +1900,8 @@ func (v *SearchView) cardNative(gtx layout.Context, th *theme.Theme, cl *Colors,
 	overRich := explore && (c.rich.body != nil && c.rich.body.Pointer() || c.rich.extra != nil && c.rich.extra.Pointer())
 	hovered := c.click.Hovered() || c.more.Hovered() || c.chip.Hovered() || c.bar.Hovered() ||
 		c.reacts.Hovered() || c.atts.Hovered() || overRich ||
-		c.fwd.Hovered() || c.jump.Hovered() || c.kebab.Hovered() || v.menuCard == i
+		c.fwd.Hovered() || c.jump.Hovered() || c.kebab.Hovered() || v.menuCard == i ||
+		c.time.Hovered() // the time's link is the card's too (SearchResult's onMouseMove on its root); the bar, drawn after, sits above it
 	c.hov = hovered
 	bg := cl.Bg
 	if hovered {
@@ -1917,7 +1929,25 @@ func (v *SearchView) cardNative(gtx layout.Context, th *theme.Theme, cl *Colors,
 		ww := textW(gtx, th, 13, theme.Regular, c.when)
 		at(gtx, image.Pt(right-ww, padT), func(gtx layout.Context) layout.Dimensions {
 			return vcenter(gtx, nameH, func(gtx layout.Context) layout.Dimensions {
-				return text(gtx, th, 13, theme.Regular, cl.Fg3, c.when)
+				d := text(gtx, th, 13, theme.Regular, cl.Fg3, c.when)
+				// SearchMessage's renderTimestamp: Timestamp full (no
+				// tooltip) with the message's permalink as its link,
+				// whose onTimestampClick only prevents the navigation: the
+				// click is the card's (open the result); a right-click,
+				// the link's menu
+				lc := c.time.Layout(gtx, th, d.Size, d.Size.Y-d.Baseline, cl.Fg3, nil)
+				if lc.Clicked {
+					RecordRecentConversation(m.Channel)
+					openResult(v.h, *m)
+				}
+				if lc.Menu {
+					var at image.Point
+					if pp, ok := v.h.(interface{ PointerPos() image.Point }); ok {
+						at = pp.PointerPos()
+					}
+					v.h.ShowOverlay(TimeLinkMenu(v.h, at, m.Channel, m.TS, m.ThreadTS))
+				}
+				return d
 			})
 		})
 		right -= ww + dp(gtx, 12)
@@ -2124,7 +2154,7 @@ func srDrawRich(gtx layout.Context, th *theme.Theme, cl *Colors, toks []srRichTo
 
 // cardHidden is card i for a hidden sender's message (see above).
 func (v *SearchView) cardHidden(gtx layout.Context, th *theme.Theme, cl *Colors, i, w int) layout.Dimensions {
-	c := &v.cards[i]
+	c := v.cards[i]
 	m := &v.msgs[i]
 	padL, padR, padT, padB := dp(gtx, 16), dp(gtx, 32), dp(gtx, 15), dp(gtx, 12)
 	av := dp(gtx, 36)

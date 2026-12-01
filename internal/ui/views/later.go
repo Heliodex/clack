@@ -21,6 +21,7 @@ import (
 	"context"
 	"image"
 	"image/color"
+	"log"
 	"runtime"
 	"slices"
 	"sort"
@@ -41,6 +42,7 @@ import (
 	"gioui.org/widget"
 
 	"github.com/some-du6e/clack/internal/core"
+	"github.com/some-du6e/clack/internal/expandable"
 	"github.com/some-du6e/clack/internal/i18n"
 	"github.com/some-du6e/clack/internal/ui/popups"
 	"github.com/some-du6e/clack/internal/ui/theme"
@@ -192,9 +194,11 @@ type savedBase struct {
 	refetch map[string][]string
 }
 
-func newSavedBase(h Host) savedBase {
+// newSavedBase is a saved page's base; viewCtx is its previews' view
+// context (expander.go).
+func newSavedBase(h Host, viewCtx string) savedBase {
 	return savedBase{
-		base:  newBase(h),
+		base:  newBaseIn(h, viewCtx),
 		convs: map[string]core.ConvRef{},
 		rows:  map[string]*laterRow{},
 		gone:  map[string]time.Time{},
@@ -422,7 +426,9 @@ func (s *savedBase) drainDone() {
 			if d.key != "" {
 				delete(s.gone, d.key)
 			}
-			s.h.Toast("Couldn’t update your saved items: " + friendlyErr(d.err))
+			// maybeEnqueueLaterTodoGenericErrorToast (BulkActionErrorToast)
+			log.Printf("views: saved items write: %v", d.err)
+			s.h.Toast(nsLater.T("Something went wrong. Please try again."))
 		} else if d.msg != "" {
 			s.h.Toast(d.msg)
 		}
@@ -677,7 +683,8 @@ func (s *savedBase) itemBody(gtx C, it *core.SavedItem) D {
 						}),
 					)
 				}),
-				layout.Rigid(func(gtx C) D { return s.msgBody(gtx, m, false, 3) }),
+				// .p-saved_item--message is cursor: pointer (handBody)
+				layout.Rigid(func(gtx C) D { return s.handBody(gtx, func(gtx C) D { return s.msgBody(gtx, m, false, 3) }) }),
 			)
 		}),
 	)
@@ -863,7 +870,9 @@ type Later struct {
 
 // NewLater builds the To-dos page.
 func NewLater(h Host) *Later {
-	l := &Later{savedBase: newSavedBase(h)}
+	// the Later route's view (SavedForLaterPage) wraps its page in
+	// wS({id: SAVED_FOR_LATER_PAGE}), as TodosPage does
+	l := &Later{savedBase: newSavedBase(h, expandable.ViewSavedForLater)}
 	l.mediaPane = "later"
 	l.todos = true
 	l.feed.filter = core.SavedFilterTodos
@@ -1490,7 +1499,9 @@ type Saved struct {
 
 // NewSaved builds the Saved page.
 func NewSaved(h Host) *Saved {
-	s := &Saved{savedBase: newSavedBase(h)}
+	// no view context: the Bookmarks route's view is BookmarksPage itself,
+	// under no MessageContainerContext provider (expandable's view contexts)
+	s := &Saved{savedBase: newSavedBase(h, "")}
 	s.feed.filter = core.SavedFilterSaved
 	s.feeds = []*savedFeed{&s.feed}
 	s.list.Axis = layout.Vertical

@@ -426,6 +426,15 @@ func logCode(code string) string {
 // RateLimited is returned when Slack answers 429 too many times in a row.
 var RateLimited = errors.New("slack: rate limited")
 
+// RateLimitWait is a call whose context ended while it waited out a
+// 429's Retry-After: it is the context's error (errors.Is), and a rate
+// limit to the callers that ask for one (core.RateLimited: the feedback
+// dialog's text, as Slack's queue rejects such a call with its 429).
+type RateLimitWait struct{ Err error }
+
+func (e *RateLimitWait) Error() string { return "slack: rate limited: " + e.Err.Error() }
+func (e *RateLimitWait) Unwrap() error { return e.Err }
+
 // cookieHeader sends d only. d-s is never sent: Slack re-sets it on every
 // response to the current Unix time (a last-seen stamp), so a pasted d-s is
 // already older than the one the browser sends next. Presenting an older
@@ -654,19 +663,25 @@ func (c *Client) Edge(ctx context.Context, path string, body map[string]any, out
 	if tok == "" {
 		tok = c.Creds.Token
 	}
+	body["token"] = tok
+	body["enterprise_token"] = tok
+	b, _ := json.Marshal(body)
+	u := c.EdgeBase() + "/" + path + "?_x_app_name=client"
+	return c.post(ctx, "edge:"+path, u, "text/plain;charset=UTF-8", b, out)
+}
+
+// EdgeBase is the edge cache's URL for the signed-in enterprise (the team
+// off Grid), which Edge puts each method's path after: Slack's flannel URL.
+func (c *Client) EdgeBase() string {
 	ent := c.Creds.EnterpriseID
 	if ent == "" {
 		ent = c.Creds.Team
 	}
-	body["token"] = tok
-	body["enterprise_token"] = tok
-	b, _ := json.Marshal(body)
 	base := c.EdgeURL
 	if base == "" {
 		base = "https://edgeapi.slack.com/cache/"
 	}
-	u := base + ent + "/" + path + "?_x_app_name=client"
-	return c.post(ctx, "edge:"+path, u, "text/plain;charset=UTF-8", b, out)
+	return base + ent
 }
 
 // SlowCall is the duration above which a call's method name and timing are logged.
@@ -762,12 +777,18 @@ func (c *Client) doPost(ctx context.Context, method, u, ctype string, body []byt
 			log.Printf("slack: %s rate limited, retrying in %ds", method, wait)
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return &RateLimitWait{ctx.Err()}
 			case <-time.After(time.Duration(wait) * time.Second):
 			}
 			continue
 		}
-		data, err := io.ReadAll(resp.Body)
+		var rd io.Reader = resp.Body
+		hint := resp.ContentLength
+		if _, ok := out.(*canvasAnswer); ok {
+			rd = io.LimitReader(resp.Body, MaxCanvasAnswer+1) // past quip's cap nothing would read it
+			hint = min(hint, MaxCanvasAnswer+1)
+		}
+		data, err := readBody(rd, hint)
 		resp.Body.Close()
 		if err != nil {
 			unanswered(ctx, u, err) // cut off before the whole answer came
@@ -777,6 +798,16 @@ func (c *Client) doPost(ctx context.Context, method, u, ctype string, body []byt
 		if resp.StatusCode >= 400 && resp.StatusCode != 200 {
 			return &HTTPError{Method: method, Status: resp.StatusCode, RetryAfter: retryAfterSecs(resp.Header.Get("Retry-After")), Body: kept(ctx, data),
 				text: fmt.Sprintf("slack %s: http %d", method, resp.StatusCode)}
+		}
+		if bin, ok := out.(*canvasAnswer); ok { // a canvas call: binary protobuf (CanvasCall)
+			if len(data) > MaxCanvasAnswer {
+				return fmt.Errorf("slack %s: an answer over %d bytes", method, MaxCanvasAnswer)
+			}
+			if err := canvasJSONError(method, resp, data); err != nil {
+				return err
+			}
+			bin.b = data
+			return nil
 		}
 		// {"ok":true…: no need to parse the whole body (7 MB for
 		// emoji.list) just to read "ok"; the decode below validates it
@@ -1309,25 +1340,49 @@ func unhex(c byte) byte {
 
 // UploadBytes sends file contents to an upload URL from
 // files.getUploadURL the way Slack's UploadQueue does: a multipart POST of
-// one "file" part. (Slack's XMLHttpRequest has no withCredentials, so a
+// one "file" part, named filename and typed as Chromium types a File of
+// that name (FileType; UploadPart). (Slack's XMLHttpRequest has no withCredentials, so a
 // browser sends no cookie to files.slack.com; Clack keeps sending the
 // session's cookies on every request, as its session tests require.)
 // progress (may be nil) is called as the body is written: every ~64 KB
 // and once at the end, with the multipart body size as total. It runs on
 // the calling goroutine.
 func (c *Client) UploadBytes(ctx context.Context, uploadURL, filename string, data []byte, progress func(sent, total int64)) error {
+	return c.UploadPart(ctx, uploadURL, MultipartFile{Field: "file", Name: filename, Type: FileType(filename), Data: data}, progress)
+}
+
+// UploadPart posts f to upload_url as Slack's UploadQueue posts a file: a
+// FormData holding it as "file", nothing else. Its part is named and typed
+// as FormData writes a File: f.Name (", CR and LF percent-encoded) and
+// f.Type, application/octet-stream when that's "". A snippet is a Blob, so
+// FormData names it "blob" (uploadSnippet; the name goes to
+// files.getUploadURL). Go's CreateFormFile typed every part
+// application/octet-stream, and Slack filed every upload as Binary (a .js
+// came back filetype binary, 2026-11-22).
+func (c *Client) UploadPart(ctx context.Context, uploadURL string, f MultipartFile, progress func(sent, total int64)) error {
 	if c.Allow != nil {
 		return fmt.Errorf("%w: a file upload", ErrNotAllowed)
 	}
 	if c.SignedOut() {
 		return ErrSignedOut
 	}
+	field, typ := f.Field, f.Type
+	if field == "" {
+		field = "file"
+	}
+	if typ == "" {
+		typ = "application/octet-stream"
+	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	fw, err := mw.CreateFormFile("file", filename)
+	h := textproto.MIMEHeader{}
+	h.Set("Content-Disposition", `form-data; name="`+formDataName.Replace(field)+`"; filename="`+formDataName.Replace(f.Name)+`"`)
+	h.Set("Content-Type", typ)
+	fw, err := mw.CreatePart(h)
 	if err != nil {
 		return err
 	}
+	data := f.Data
 	if _, err := fw.Write(data); err != nil {
 		return err
 	}
@@ -1380,4 +1435,47 @@ func (p *progressReader) Read(b []byte) (int, error) {
 		p.f(p.sent, p.total)
 	}
 	return n, err
+}
+
+// readBody reads r to its end as io.ReadAll does, in chunks that double
+// to 4 MB and then one copy of the whole: io.ReadAll grows one slice by a
+// quarter at a time once it's large, allocating about five times a long
+// answer (a page of 908,000-character messages, 120 MB: 600 MB of
+// garbage), where this allocates twice it. hint is the answer's
+// Content-Length when known (-1 otherwise: a gzipped answer the
+// transport decompresses), and the first chunk is that long. Like
+// io.ReadAll it reads with plain Reads: io.EOF ends the answer, any other
+// error (io.ErrUnexpectedEOF from a connection cut mid-answer, a body
+// shorter than its Content-Length, a gzip stream cut short) comes back
+// with what came before it.
+func readBody(r io.Reader, hint int64) ([]byte, error) {
+	size := 8 << 10
+	if hint > 0 && hint < 1<<30 {
+		size = int(hint) + 1 // the byte more sees the end without a second chunk
+	}
+	var chunks [][]byte
+	c := make([]byte, 0, size)
+	for {
+		n, err := r.Read(c[len(c):cap(c)])
+		c = c[:len(c)+n]
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			if len(chunks) == 0 {
+				if len(c) >= cap(c)/2 {
+					return c, err
+				}
+				return bytes.Clone(c), err // not a mostly empty chunk kept
+			}
+			return bytes.Join(append(chunks, c), nil), err
+		}
+		if len(c) == cap(c) {
+			chunks = append(chunks, c)
+			if size < 4<<20 {
+				size = min(size*2, 4<<20)
+			}
+			c = make([]byte, 0, size)
+		}
+	}
 }

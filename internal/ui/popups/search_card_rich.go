@@ -161,7 +161,7 @@ func (v *SearchView) srCompactBody(m *core.Message) []richtext.Block {
 // srRichOf is card i's views, built again when its message, the plugin
 // text, the query or its expanded state changes.
 func (v *SearchView) srRichOf(i int) *srCardRich {
-	c := &v.cards[i]
+	c := v.cards[i]
 	m := &v.msgs[i]
 	terms := v.q.Highlights()
 	key := m.Channel + "/" + m.TS + "\x00" + m.EditedTS + "\x00" + c.ovText + "\x00" + strings.Join(terms, "\x01") +
@@ -192,7 +192,11 @@ func (v *SearchView) srRichOf(i int) *srCardRich {
 	r.capped = capped
 	r.long = len([]rune(richtext.PlainText(richtext.Doc{Blocks: extra}))) > 600
 	r.body, r.extra = nil, nil
-	o := richview.Options{Channel: m.Channel, TS: m.TS}
+	// no ViewContext: SearchResult sits under no MessageContainerContext
+	// provider, so a result's expandable keys carry none (expandable's
+	// view contexts); and no MessageKitAttachments: renderAttachments
+	// draws every attachment (IT2K), none past a limit
+	o := richview.Options{Channel: m.Channel, TS: m.TS, NoAttachmentLimit: true}
 	if len(body) > 0 {
 		bo := o
 		bo.Edited = m.DisplaysEdited()
@@ -248,7 +252,7 @@ func (v *SearchView) srRichStyle(th *theme.Theme) *richview.Style {
 // srRichMeasure lays out card i's body and extras bw wide (recorded, not
 // yet drawn) and works out the clamps.
 func (v *SearchView) srRichMeasure(gtx layout.Context, th *theme.Theme, i, bw, lh int) srRichParts {
-	c := &v.cards[i]
+	c := v.cards[i]
 	r := v.srRichOf(i)
 	st := v.srRichStyle(th)
 	hd := srCardHandler{srWOHandler{v}, i}
@@ -374,16 +378,65 @@ func (h srCardHandler) PlainClick() {
 	openResult(h.v.h, m)
 }
 
+// ChartAction is a data_visualization block's More actions on the card:
+// its menu.
+func (h srCardHandler) ChartAction(dv *richtext.DataViz, btn image.Rectangle, window bool) {
+	if mn := NewChartMenu(h.v.h, ActionAnchor(btn, window), dv); mn != nil {
+		h.v.h.ShowOverlay(mn)
+	}
+}
+
+// The image hover group's Download and More actions: without these the
+// images here would lose them with no test going red.
+var (
+	_ richview.ImageDownloadHandler = srCardHandler{}
+	_ richview.ImageMenuHandler     = srCardHandler{}
+)
+
+// DownloadImageFile is an image's AttachmentImageActions Download on the
+// card: the image's Slack file.
+func (h srCardHandler) DownloadImageFile(f *richtext.File) {
+	if f != nil {
+		DownloadFile(h.v.h, f)
+	}
+}
+
+// ImageMenu is an image's More actions on the card (AttachmentImageActions'
+// menu): Copy link, and Hide image when it has an expandable.
+func (h srCardHandler) ImageMenu(href, key string, btn image.Rectangle, closed func()) {
+	h.v.h.ShowOverlay(NewImageActionsMenu(h.v.h, ActionAnchor(btn, false), href, key, closed))
+}
+
+// DataTableAction is a data_table's header button or column header on the
+// card.
+func (h srCardHandler) DataTableAction(act string, c *richview.TableControl, btn image.Rectangle) {
+	DataTableAction(h.v.h, act, c, ActionAnchor(btn, c.Window))
+}
+
+// ContactCardAction is a contact card's action on the card.
+func (h srCardHandler) ContactCardAction(act string, c *richtext.ContactCard, _ image.Rectangle, _ bool) {
+	ContactCardAction(h.v.h, act, c)
+}
+
+// SharePromptSend is a share_prompt's Send to {agentName} on the card.
+func (h srCardHandler) SharePromptSend(p *richtext.SharePrompt) { SharePromptSend(h.v.h, p) }
+
+// EventAction is an event card's action on the card.
+func (h srCardHandler) EventAction(act string, ev *richtext.Event, ch, ts string, btn image.Rectangle, window bool) {
+	EventAction(h.v.h, act, ev, ch, ts, ActionAnchor(btn, window))
+}
+
+// TimelineSources is a timeline section's "(Sources)" on the card: its
+// sources modal.
+func (h srCardHandler) TimelineSources(sec *richtext.TimelineSection, _ image.Rectangle) {
+	OpenTimelineSources(h.v.h, sec)
+}
+
+// OpenFile is handleFileContainerClick (OpenFileCard): a hosted .exe or
+// zip downloads in the app; only a remote or external file's own link
+// and a PDF's page open the browser.
 func (h srCardHandler) OpenFile(f *richtext.File) {
-	if f == nil {
-		return
-	}
-	switch {
-	case f.Permalink != "":
-		lbOpen(h.v.h, f.Permalink)
-	case f.URL != "":
-		lbOpen(h.v.h, f.URL)
-	}
+	OpenFileCard(h.v.h, f, func(u string) { lbOpen(h.v.h, u) })
 }
 
 // richPlain is the card's drawn text (tests): the body's and extras'

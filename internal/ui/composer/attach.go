@@ -42,6 +42,7 @@ import (
 	"github.com/some-du6e/clack/internal/i18n"
 	"github.com/some-du6e/clack/internal/imgcache" // registers WebP for image.DecodeConfig
 	"github.com/some-du6e/clack/internal/localimg"
+	"github.com/some-du6e/clack/internal/richtext"
 	"github.com/some-du6e/clack/internal/ui/icons"
 	"github.com/some-du6e/clack/internal/ui/popups"
 	"github.com/some-du6e/clack/internal/ui/shortcut"
@@ -119,9 +120,19 @@ type attChip struct {
 	kind  attKind
 	// thumbURL is Slack's thumbnail of a restored file (draft_files.go).
 	thumbURL string
+	// server is a restored file's own (files.info, metaDone): Slack's
+	// PendingFile has the file object then, so its icon goes by its
+	// filetype (attIconArt). Guarded by attachments.mu.
+	server *richtext.File
 	// clip is a recorded voice clip's File fields (clips.go); nil for any
 	// other file.
 	clip *clipMeta
+	// ftype is its File's type, fixed when the chip is made (attFileType,
+	// out of attachments.mu: the OS lookup can read the registry, UTType or
+	// the XDG database), as Chromium fixes File.type when it makes the File
+	// and a plugin renaming the file leaves it; a file a draft named by id
+	// alone gets the server's mimetype when files.info answers (metaDone)
+	ftype string
 	// loading: a restored file the draft named by id alone, whose
 	// files.info is out (Slack's unknown file: MissingText bars over an
 	// exception tile); gone: it never came (a non-existent file: "This
@@ -259,7 +270,7 @@ func (a *attachments) Files() []core.UploadFile {
 	defer a.mu.Unlock()
 	var out []core.UploadFile
 	for _, c := range a.chips {
-		out = append(out, core.UploadFile{Name: c.name, Title: c.title, Data: c.data, Subtype: c.subtype()})
+		out = append(out, core.UploadFile{Name: c.name, Title: c.title, Data: c.data, Subtype: c.subtype(), Type: c.mime()})
 	}
 	return out
 }
@@ -271,6 +282,22 @@ func (c *attChip) subtype() string {
 	}
 	return ""
 }
+
+// mime is the upload part's type where the File has its own: a clip's is
+// the recorder's (audio/mp4, getAudioMIMEType's first in Chromium 156), not
+// the audio/x-m4a Chromium would give its .m4a name. "" elsewhere: the
+// part is typed by the name (slack.FileType).
+func (c *attChip) mime() string {
+	if c.clip != nil {
+		return c.clip.mime
+	}
+	return ""
+}
+
+// fileTypeLocked is c's File type (ftype). Layout and pendingLocked read
+// it every frame and never ask the OS: it was looked up once, before the
+// chip was made. Call with attachments.mu held.
+func (c *attChip) fileTypeLocked() string { return c.ftype }
 
 // sendBatch is what one send takes from the composer.
 type sendBatch struct {
@@ -301,7 +328,7 @@ func (a *attachments) takeForSend() (b sendBatch) {
 			c.pf.Title = c.title
 			b.pending = append(b.pending, c.pf)
 		default:
-			b.raw = append(b.raw, core.UploadFile{Name: c.name, Title: c.title, Data: c.data, Subtype: c.subtype()})
+			b.raw = append(b.raw, core.UploadFile{Name: c.name, Title: c.title, Data: c.data, Subtype: c.subtype(), Type: c.mime()})
 		}
 	}
 	a.chips, a.total = nil, 0
@@ -354,6 +381,7 @@ func (a *attachments) Add(name string, data []byte) { a.add(name, data) }
 func (a *attachments) add(name string, data []byte) bool {
 	name = attCleanName(name)
 	upload := a.h.Core() != nil // prepare uploads only with a core
+	ft := attFileType(name, "") // the OS lookup, before the lock
 	a.mu.Lock()
 	err := attCheckAdd(a.pendingLocked(), a.total, int64(len(data)))
 	var c *attChip
@@ -362,7 +390,7 @@ func (a *attachments) add(name string, data []byte) bool {
 		// corner spinner, isUploading): prepare runs on its own goroutine,
 		// which may start a frame or more later.
 		c = &attChip{id: int(attNextID.Add(1)), name: name, title: name, data: data, kind: attKindOf(name, data),
-			pf: core.NewPendingFile(name, name, data), preparing: upload, ptotal: int64(len(data))}
+			pf: core.NewPendingFile(name, name, data), preparing: upload, ptotal: int64(len(data)), ftype: ft}
 		a.chips = append(a.chips, c)
 		a.total += int64(len(data))
 	}
@@ -396,13 +424,13 @@ func (a *attachments) prepare(c *attChip) {
 	}
 	a.mu.Lock()
 	c.preparing, c.ptotal = true, int64(len(c.data))
-	name, data, sub := c.name, c.data, c.subtype()
+	name, data, sub, typ, ft := c.name, c.data, c.subtype(), c.mime(), c.fileTypeLocked()
 	a.mu.Unlock()
 	a.h.Invalidate()
 
 	// The name the file goes out under: Slack's upload reads File.name,
 	// which plugins may redefine (AnonymiseFileNames).
-	if n := uploadName(name, attMime(name)); n != name {
+	if n := uploadName(name, ft); n != name {
 		a.mu.Lock()
 		if c.title == c.name { // not renamed meanwhile
 			c.title = n
@@ -430,7 +458,7 @@ func (a *attachments) prepare(c *attChip) {
 		}
 	}
 	// addAndUploadPendingFile (AnonymizeFilenames renames the file here).
-	pu, err := prepareFile(context.Background(), coreAPI{a.h.Core()}, core.UploadFile{Name: name, Title: name, Data: data, Subtype: sub}, prog)
+	pu, err := prepareFile(context.Background(), coreAPI{a.h.Core()}, core.UploadFile{Name: name, Title: name, Data: data, Subtype: sub, Type: typ}, prog)
 	a.mu.Lock()
 	c.preparing = false
 	var p core.PreparedUpload
@@ -532,24 +560,13 @@ func (a *attachments) later(f func()) { laterFor(a.core, a.h, f) }
 
 // ---- file types ----
 
-// attKind is how a file is drawn: an image thumbnail or a card with a
-// colored type tile.
+// attKind is how a file is drawn: an image thumbnail, or a card with the
+// File's svgicon (attIconArt) over its type line.
 type attKind struct {
 	Label string // type line: "PDF", "Zip", "PNG"
-	Color uint32 // tile color
-	Icon  string // icons name for the tile
+	Icon  string // icons name for the in-app picker's row
 	Image bool   // decodable image: drawn as a thumbnail
 }
-
-const (
-	attBlue   = 0x1264a3
-	attRed    = 0xe01e5a
-	attGray   = 0x616061
-	attGreen  = 0x2bac76
-	attOrange = 0xe8912d
-	attPurple = 0x7c3085
-	attTeal   = 0x1d9bd1
-)
 
 var attLabels = map[string]string{
 	"pdf": "PDF", "zip": "Zip", "gz": "GZip", "tgz": "GZip", "jpg": "JPEG", "jpeg": "JPEG",
@@ -575,14 +592,10 @@ func attExtSet(s string) map[string]bool {
 var (
 	attImageExts   = attExtSet("png jpg jpeg gif webp bmp")
 	attPictureExts = attExtSet("heic heif tif tiff svg ico avif psd")
-	attArchiveExts = attExtSet("zip gz tgz tar 7z rar bz2 xz zst dmg iso")
-	attDocExts     = attExtSet("doc docx odt rtf pages")
 	attSheetExts   = attExtSet("xls xlsx ods csv tsv numbers")
-	attSlideExts   = attExtSet("ppt pptx odp key")
 	attVideoExts   = attExtSet("mp4 mov webm mkv avi m4v mpg mpeg wmv")
 	attAudioExts   = attExtSet("mp3 wav m4a ogg oga flac aac opus wma")
 	attCodeExts    = attExtSet("go py js mjs jsx ts tsx java c h cpp cc hpp cs rs rb php sh bash zsh swift kt sql json yaml yml toml xml html htm css")
-	attTextExts    = attExtSet("txt log md")
 )
 
 // attKindOf maps a file name (and its first bytes, for images with a wrong
@@ -596,34 +609,24 @@ func attKindOf(name string, data []byte) attKind {
 	if ext == "" {
 		label = "File"
 	}
-	k := attKind{Label: label, Color: attBlue, Icon: "files"}
+	k := attKind{Label: label, Icon: "files"}
 	switch {
 	case attImageExts[ext]:
-		k.Color, k.Icon, k.Image = attGreen, "image", true
+		k.Icon, k.Image = "image", true
 	case attPictureExts[ext]:
-		k.Color, k.Icon = attGreen, "image"
-	case ext == "pdf":
-		k.Color = attRed
-	case attArchiveExts[ext]:
-		k.Color = attGray
-	case attDocExts[ext]:
-		k.Color = attBlue
+		k.Icon = "image"
 	case attSheetExts[ext]:
-		k.Color, k.Icon = attGreen, "list-view"
-	case attSlideExts[ext]:
-		k.Color = attOrange
+		k.Icon = "list-view"
 	case attVideoExts[ext]:
-		k.Color, k.Icon = attPurple, "video"
+		k.Icon = "video"
 	case attAudioExts[ext]:
-		k.Color, k.Icon = attOrange, "volume"
+		k.Icon = "volume"
 	case attCodeExts[ext]:
-		k.Color, k.Icon = attTeal, "code"
-	case attTextExts[ext]:
-		k.Color = attGray
+		k.Icon = "code"
 	}
 	if !k.Image && len(data) > 0 {
 		if mt := http.DetectContentType(data[:min(len(data), 512)]); attDecodable(mt) {
-			k.Image, k.Color, k.Icon = true, attGreen, "image"
+			k.Image, k.Icon = true, "image"
 			if ext == "" {
 				k.Label = strings.ToUpper(strings.TrimPrefix(mt, "image/"))
 			}
@@ -1095,6 +1098,10 @@ var (
 	errAttNoClipImage = errors.New("There's no image on the clipboard")
 	errAttClipTools   = errors.New("Pasting images needs xclip (X11) or wl-clipboard (Wayland)")
 	errAttClipNone    = errors.New("Pasting images isn't supported on this system yet")
+	// errAttClipBusy: another app kept the clipboard open (Windows:
+	// winclip.ErrBusy), or the main thread was too busy to read the
+	// pasteboard (macOS)
+	errAttClipBusy = errors.New("The clipboard is busy. Try pasting again.")
 )
 
 // PasteClipboardImage probes the system clipboard for an image (async) and
@@ -1134,6 +1141,43 @@ func (a *attachments) pasteImage(explicit bool) *filePaste {
 			case errors.Is(err, errAttTooBig):
 				a.toast(attRejectText(attPastedName(mime), err))
 			case explicit:
+				a.toast(err.Error())
+			}
+			return
+		}
+		a.add(attPastedName(mime), data)
+	}()
+	return fp
+}
+
+// pasteFromSnap is pasteImage for a paste whose clipboard was read in one
+// snapshot (pasteSnap): the same answer, from the snapshot's files and
+// picture.
+func (a *attachments) pasteFromSnap(s *pasteSnap) *filePaste {
+	if !a.pasting.CompareAndSwap(false, true) {
+		return nil
+	}
+	fp := newFilePaste()
+	go func() {
+		defer a.pasting.Store(false)
+		defer fp.decide(false)
+		<-s.done
+		if len(s.files) > 0 {
+			fp.decide(true)
+			a.addPaths(s.files)
+			return
+		}
+		data, mime, err := s.img, s.imgMime, s.imgErr
+		if err == nil && !strings.HasPrefix(http.DetectContentType(data), "image/") {
+			err = errAttNoClipImage
+		}
+		fp.decide(err == nil || errors.Is(err, errAttTooBig))
+		if err != nil {
+			switch {
+			case errors.Is(err, errAttTooBig):
+				a.toast(attRejectText(attPastedName(mime), err))
+			case errors.Is(err, errAttClipBusy):
+				// the paste read nothing: another app kept the clipboard open
 				a.toast(err.Error())
 			}
 			return
@@ -1283,8 +1327,10 @@ func (w *attCapped) Write(p []byte) (int, error) {
 
 type attView struct {
 	c         *attChip
-	name      string // the file name it uploads under
-	title     string // the name the chip shows
+	name      string         // the file name it uploads under
+	title     string         // the name the chip shows
+	typ       string         // its File's type (attFileType)
+	server    *richtext.File // a restored file's own (attChip.server)
 	thumb     paint.ImageOp
 	thumbPx   int
 	preparing bool
@@ -1313,7 +1359,7 @@ func (a *attachments) Layout(gtx layout.Context) layout.Dimensions {
 			c.thumbBusy = true
 			go a.makeThumb(c, px)
 		}
-		views[i] = attView{c: c, name: c.name, title: c.title, thumb: c.thumb, thumbPx: c.thumbPx,
+		views[i] = attView{c: c, name: c.name, title: c.title, typ: c.fileTypeLocked(), server: c.server, thumb: c.thumb, thumbPx: c.thumbPx,
 			preparing: c.preparing, failed: c.prepErr != nil && c.prepared == nil,
 			asImage: c.kind.Image && !c.thumbBad && !c.loading && !c.gone, size: c.size(),
 			loading: c.loading, gone: c.gone}
@@ -1541,17 +1587,16 @@ func (a *attachments) drawCard(gtx layout.Context, th *theme.Theme, v attView, r
 	fillRRect(gtx, r, rad, th.C.Bg)
 	strokeRRect(gtx, r, rad, max(1, gtx.Dp(1)), th.C.Border)
 	pad := gtx.Dp(11)
-	tile := gtx.Dp(40)
+	tile := gtx.Dp(attIconPx) // FileEntityThumbnailIcon at medium (attach_icon.go)
 	if v.loading || v.gone {
 		a.drawMetaCard(gtx, th, v, pad, tile, r)
 		return
 	}
-	fillRRect(gtx, image.Rect(pad, pad, pad+tile, pad+tile), gtx.Dp(8), rgb(k.Color))
-	ic := gtx.Dp(22)
-	offset(gtx, pad+(tile-ic)/2, pad+(tile-ic)/2, func(gtx layout.Context) layout.Dimensions {
-		return icons.Get(k.Icon)(gtx, unit.Dp(22), rgb(0xffffff))
+	// the File's svgicon (its own rounded tile), centred down the card
+	offset(gtx, pad, (r.Dy()-tile)/2, func(gtx layout.Context) layout.Dimensions {
+		return icons.Art(gtx, attIconArt(v), tile)
 	})
-	tx := pad + tile + gtx.Dp(12)
+	tx := pad + tile + gtx.Dp(12) // c-base_entity--medium's avatar: margin-right 12px
 	tw := max(r.Dx()-tx-gtx.Dp(12), 0)
 	sh := th.Shaper
 	offset(gtx, tx, pad, func(gtx layout.Context) layout.Dimensions {
@@ -1888,6 +1933,9 @@ clicks:
 	return layout.Dimensions{Size: image.Pt(w, total)}
 }
 
+// attPickerCursor is the in-app picker's cursor row (Slack's blue).
+const attPickerCursor = 0x1264a3
+
 func (b *attBrowser) row(gtx layout.Context, th *theme.Theme, i, w, h int) layout.Dimensions {
 	e := b.entries[i]
 	click := &b.clicks[i]
@@ -1897,7 +1945,7 @@ func (b *attBrowser) row(gtx layout.Context, th *theme.Theme, i, w, h int) layou
 		fg, sub := th.C.Fg, th.C.FgMuted
 		switch {
 		case cur:
-			fillRect(gtx, r, rgb(attBlue))
+			fillRect(gtx, r, rgb(attPickerCursor))
 			fg, sub = rgb(0xffffff), rgb(0xffffff)
 		case click.Hovered():
 			fillRect(gtx, r, th.C.BgHover)

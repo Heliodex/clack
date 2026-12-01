@@ -51,6 +51,10 @@ type EditorStyle struct {
 	PlaceholderText                                      string
 	MaxHeight                                            unit.Dp
 	EmojiSize                                            unit.Dp
+	// NativeEmojiGap is the space after a standard emoji, at 1x only (0:
+	// none): a canvas's native glyph span's margin-right on a 1x Mac, as
+	// richview.Style's NativeEmojiGap.
+	NativeEmojiGap unit.Dp
 	// Embolden strokes text glyphs this many pixels wider (0 = off), to
 	// match richview's text where the editor replaces it (canvas blocks).
 	Embolden float32
@@ -155,10 +159,19 @@ const (
 // value also works).
 type Editor struct {
 	missed []event.Event // key events KeepFocus read while it wasn't drawn (editor_focus.go)
+	stolen stolenKeys    // shortcuts the window redirected here, run once focused (Composer.StealKeys)
 	// Intercept, if set, is offered Enter, Tab, Up, Down, Escape (with
 	// modifiers) before the editor handles them; returning true consumes
 	// the key (used by the autocomplete popup).
 	Intercept func(name key.Name, mods key.Modifiers) bool
+	// OwnsEscape, if set, says plain Escape is the editor's while it
+	// holds (shortcut.OwnEscape: not the shell's "Close / mark as read"),
+	// as escapeClearsFormat does for a quote or code line
+	OwnsEscape func() bool
+	// MaxIndent, if set, is the deepest list level Tab and a paste make
+	// (0-based) in place of the message composer's (a canvas's editor:
+	// maxListIndentationLevel 4).
+	MaxIndent int
 
 	doc           *Doc
 	anchor, caret int
@@ -177,13 +190,24 @@ type Editor struct {
 	lastVer    uint64
 	lastSpace  bool
 
-	clipText   string
-	clipDoc    *Doc
-	slugs      edSlugs // pasted Slack links being resolved (slugs.go)
-	plainPaste bool
-	richRead   *clipRead     // HTML read started by Ctrl/Cmd+V
-	pendPaste  *pendingPaste // plain text waiting for richRead and filesRead
-	filesRead  *filePaste    // the composer's file probe for that paste
+	clipText string
+	clipDoc  *Doc
+	// clipWrote: copySel wrote the clipboard in the frame of clipWroteNow
+	// (its gtx.Now). Gio carries the write out only after the frame, so a
+	// paste in that same frame pastes clipDoc, not what the clipboard
+	// still holds (startPaste)
+	clipWrote    bool
+	clipWroteNow time.Time
+	slugs        edSlugs // pasted Slack links being resolved (slugs.go)
+	plainPaste   bool
+	richRead     *clipRead     // HTML read started by Ctrl/Cmd+V
+	pendPaste    *pendingPaste // plain text waiting for richRead and filesRead
+	filesRead    *filePaste    // the composer's file probe for that paste
+	// clipSnap is the paste's one read of the clipboard where the
+	// platform reads it at once (Windows: pasteSnap); clipSnapText, its
+	// text still to come (it stands for Gio's clipboard.ReadCmd there)
+	clipSnap     *pasteSnap
+	clipSnapText bool
 
 	events  []EditorEvent
 	filters []event.Filter
@@ -193,6 +217,19 @@ type Editor struct {
 	// CmdKCoachmark is MessageInput's onCmdKWhenSelected (not the edit
 	// composer's).
 	CmdKCoachmark bool
+
+	// OnElementContext, set by the composer, is TextyInput.onContextMenu
+	// for a right-click whose target is a link or a slug (link_target.go):
+	// it opens Texty's own menu (LinkContextMenu, SlugContextMenu) at
+	// at (window px) and reports true, and the desktop menu doesn't open
+	// (Texty calls preventDefault).
+	OnElementContext func(el edElem, at image.Point) bool
+	// OnLinkClick, set by the composer, is TextyInput.onLinkClick: a click
+	// in a link (maybeHandleLinkClick) with the link's range selected.
+	OnLinkClick func(gtx layout.Context, c linkClick)
+	linkPress   edElem      // what the last primary press targeted
+	linkPressOK bool        // linkPress is set
+	linkPressAt image.Point // where it was (editor-local px)
 
 	// Input state.
 	clicker    gesture.Click
@@ -945,7 +982,11 @@ func (e *Editor) paste(s string) { e.pasteHTML(s, "") }
 // HTML's formatting, a list if the text looks like one, else plain text.
 // Code blocks and inline code take plain text, as does Shift (paste and
 // match style).
-func (e *Editor) pasteHTML(s, html string) {
+func (e *Editor) pasteHTML(s, html string) { e.pasteClip(s, html, nil) }
+
+// pasteClip is pasteHTML with what the clipboard's rich read found:
+// Slack's own copy (slack/texty, as textyDoc reads it) before the HTML.
+func (e *Editor) pasteClip(s, html string, texty *Doc) {
 	e.init()
 	// Under "Format messages with markup" the composer shows no
 	// formatting, so pastes go in as text like typing does.
@@ -979,6 +1020,9 @@ func (e *Editor) pasteHTML(s, html string) {
 	}
 	e.begin(edOther, false)
 	a := e.typingAttr(lo, hi)
+	// Texty's getLineAtCursor, read before the selection goes: whether the
+	// caret's line has anything on it (pasteQuoted)
+	lineHasText := d.LineEnd(d.LineOf(lo)) > d.LineStart(d.LineOf(lo))
 	d.Delete(lo, hi)
 	var end int
 	line := d.LineOf(lo)
@@ -988,7 +1032,10 @@ func (e *Editor) pasteHTML(s, html string) {
 	own := (!plain || e.textOnly) && e.clipDoc != nil && s == strings.ReplaceAll(e.clipText, "\r\n", "\n")
 	var rich *Doc
 	if !plain && !own && a.Style&Code == 0 && d.Lines[line].Kind != CodeBlock {
-		if html != "" {
+		switch {
+		case texty != nil:
+			rich = texty
+		case html != "":
 			rich = docFromHTML(html)
 		}
 		if rich == nil {
@@ -998,10 +1045,14 @@ func (e *Editor) pasteHTML(s, html string) {
 	switch {
 	case own && e.textOnly:
 		end = d.InsertDoc(lo, textOnlyDoc(e.clipDoc))
+	case own && d.Lines[line].Kind == Quote:
+		// the composer's own copy is slack/texty in Slack: into a quote
+		// the same way as any other
+		end = d.pasteQuoted(lo, e.clipDoc.Clone(), lineHasText)
 	case own:
 		end = d.InsertDoc(lo, e.clipDoc)
 	case rich != nil:
-		end = e.pasteRich(lo, rich)
+		end = e.pasteRich(lo, rich, lineHasText)
 		if LinkTransforms != nil {
 			end = transformPastedLinks(d, lo, end)
 		}
@@ -1058,6 +1109,7 @@ func (e *Editor) Update(gtx layout.Context) (EditorEvent, bool) {
 	if ev, ok := e.pop(); ok {
 		return ev, true
 	}
+	e.flushSnap(gtx)
 	e.flushPaste(gtx)
 	e.processPointer(gtx)
 	if len(e.events) == 0 {
@@ -1100,6 +1152,23 @@ func (e *Editor) hitPos(pt image.Point) int {
 }
 
 func (e *Editor) onClick(gtx layout.Context, ev gesture.ClickEvent) {
+	macCtx := ev.Source == pointer.Mouse && ctxclick.Mac && ev.Modifiers.Contain(key.ModCtrl)
+	switch {
+	case macCtx:
+		// a macOS Ctrl+click is a context click (spellContextEvents): it
+		// opens the link menu, and its click opens no popover
+		e.linkPressOK = false
+		if ev.Kind == gesture.KindClick {
+			return
+		}
+	case ev.Kind == gesture.KindPress && ev.Source == pointer.Mouse:
+		defer e.noteLinkPress(ev) // after the press placed the caret
+	case ev.Kind == gesture.KindClick && ev.Source == pointer.Mouse:
+		e.onLinkRelease(gtx, ev) // the click event: Texty's onInputClick
+		return
+	case ev.Kind == gesture.KindCancel:
+		e.linkPressOK = false
+	}
 	if !((ev.Kind == gesture.KindPress && ev.Source == pointer.Mouse) ||
 		(ev.Kind == gesture.KindClick && ev.Source != pointer.Mouse)) {
 		return
@@ -1174,7 +1243,26 @@ func (e *Editor) onDrag(gtx layout.Context, ev pointer.Event) {
 	}
 }
 
+// stolenKeys are shortcuts the window redirected to the editor (Mod+B,
+// Mod+I, Mod+V) in the frame at, for its next draw with the focus.
+type stolenKeys struct {
+	keys []key.Event
+	at   time.Time
+}
+
 func (e *Editor) processKeys(gtx layout.Context) {
+	if len(e.stolen.keys) > 0 {
+		// keys the window redirected here before the focus came
+		// (Composer.StealKeys): run with the focus there by now, else
+		// dropped
+		st := e.stolen
+		e.stolen = stolenKeys{}
+		if gtx.Focused(e) && gtx.Now.Sub(st.at) < time.Second {
+			for _, k := range st.keys {
+				e.command(gtx, k)
+			}
+		}
+	}
 	for {
 		ev, ok := e.nextKeyEvent(gtx)
 		if !ok {
@@ -1332,9 +1420,10 @@ func (e *Editor) Layout(gtx layout.Context, st EditorStyle) layout.Dimensions {
 			break
 		}
 	}
-	if e.escapeClearsFormat() {
-		// Escape clears this line's quote or code block (editor_keys.go):
-		// the key is the editor's, not the shell's "Close / mark as read"
+	if e.escapeClearsFormat() || e.OwnsEscape != nil && e.OwnsEscape() {
+		// Escape clears this line's quote or code block (editor_keys.go),
+		// or does what the editor's owner has for it: the key is the
+		// editor's, not the shell's "Close / mark as read"
 		shortcut.OwnEscape(e)
 	}
 	if !e.ensureLayout() {

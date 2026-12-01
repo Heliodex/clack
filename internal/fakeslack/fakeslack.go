@@ -227,6 +227,11 @@ type Size struct {
 	// GIFs adds #gif-wall (GIFWallID) with this many messages, each a
 	// large animated GIF (gifs.go): the GIF memory test's channel.
 	GIFs int
+	// Giant adds #giant-wall (GiantWallID): of its latest Giant messages
+	// every twelfth is short and the rest are each about 908,000
+	// characters in about 92,000 lines (giant.go), then 60 older short
+	// ones: the giant message memory test's channel.
+	Giant int
 }
 
 // HackClub approximates the Hack Club Slack seen from one account.
@@ -254,6 +259,10 @@ func (s *Server) LongChannelIDs() []string {
 	}
 	return out
 }
+
+// User is the directory's member id as users/info answers it (tests that
+// want the store to hold the fixture's members up front).
+func (s *Server) User(id string) (slack.User, bool) { return s.userByID(id) }
 
 // UserIDs are the directory's ids, in order.
 func (s *Server) UserIDs() []string {
@@ -326,7 +335,7 @@ func (s *Server) variants() []slack.User {
 	x.Team = ExternalTeamID
 	xap := prof("", "Partner Bot", "", "xapp")
 	xap.Team, xap.BotID, xap.APIAppID = ExternalTeamID, ExternalAppBotID, ExternalAppAppID
-	return append([]slack.User{
+	return stampUpdated(append([]slack.User{
 		{ID: ProfileID, TeamID: TeamID, Name: "robin", RealName: "Robin Example", TZ: "Europe/Berlin", TZLabel: "Central European Time", TZOffset: 3600, Profile: p, Presence: "active"},
 		{ID: AdminID, TeamID: TeamID, Name: "avery.admin", RealName: "Avery Admin", IsAdmin: true, TZ: "America/Los_Angeles", TZOffset: -28800, Profile: a},
 		{ID: DeactivatedID, TeamID: TeamID, Name: "gone.user", RealName: "Gone User", Deleted: true, TZ: "America/New_York", TZOffset: -18000, Profile: g},
@@ -335,7 +344,21 @@ func (s *Server) variants() []slack.User {
 		{ID: AppUserID, TeamID: TeamID, Name: "deploybot", RealName: "Deploy Bot", IsBot: true, Profile: ap, Presence: "active"},
 		{ID: ExternalID, TeamID: ExternalTeamID, Name: "sam.partner", RealName: "Sam Partner", TZ: "Asia/Tokyo", TZOffset: 32400, Profile: x, Presence: "active"},
 		{ID: ExternalAppUserID, TeamID: ExternalTeamID, Name: "partnerbot", RealName: "Partner Bot", IsBot: true, Profile: xap},
-	}, append(s.roleUsers(prof), s.newBotsUsers(prof)...)...) // roles.go, new_bots.go
+	}, append(s.roleUsers(prof), s.newBotsUsers(prof)...)...)) // roles.go, new_bots.go
+}
+
+// stampUpdated gives every member without one the updated stamp Slack's
+// members always carry: variants(), the generated members and the app
+// bots here; members built inline elsewhere get it when users.info
+// answers them (userByID). The viewer's profile and photo writes move it
+// (touchUpdated).
+func stampUpdated(us []slack.User) []slack.User {
+	for i := range us {
+		if us[i].Updated == 0 {
+			us[i].Updated = FakeUpdated
+		}
+	}
+	return us
 }
 
 // appProfile is apps.profile.get's app_profile for the fixed apps (the
@@ -377,6 +400,7 @@ func (s *Server) appProfile(bot, app string) (map[string]any, bool) {
 
 // Server is a running fake.
 type Server struct {
+	remote bool // Remote: a fakeslackd in another process
 	// client.counts' threads.unread_count_by_channel (threads_by_channel.go)
 	threadsByChan map[string]int
 
@@ -450,7 +474,9 @@ type Server struct {
 	histMu sync.Mutex
 	// delAtts: chat.deleteAttachment calls (embeds.go)
 	delAtts []DeletedAttachment
-	hist    map[string][]slack.Message // channel -> all messages, newest first
+	// removedFiles: chat.removeFile calls (embeds.go)
+	removedFiles []DeletedAttachment
+	hist         map[string][]slack.Message // channel -> all messages, newest first
 	// quietReplies: replies PostReplyQuiet added, by channel/root ts,
 	// oldest first (pins.go)
 	quietReplies map[string][]slack.Message
@@ -569,6 +595,11 @@ func DefaultPrefs() map[string]any {
 			`"C0GENERAL":{"id":"C0GENERAL","count":12,"visits":[1762540000000]}}`,
 		"ia_theme":                    `{"primary":{"palette":"aubergine"},"highlight1":{"palette":"aubergine"},"highlight2":{"palette":"jade"},"important":{"palette":"aubergine"},"brightness":6,"sidebarInverted":true,"useCustomHex":false}`,
 		"window_background_gradients": true,
+		// the emoji pack prefs as Hack Club's read on 2026-11-22: the
+		// newest pack became available 2026-11-06 (no "new" pack after
+		// 11-20), nothing clicked (emoji_packs.go)
+		"emoji_packs_most_recent_available_time": 1793987493, "emoji_packs_clicked_collection_cta": false,
+		"emoji_packs_clicked_picker_cta": false, "emoji_packs_clicked_picker_post_install_cta": false,
 		// Preferences part A (prefs_a.go): Slack's server defaults
 		"show_sidebar_avatars": true, "home_unread_dot": true, "should_show_connect_section": true,
 		"mute_sounds": false, "mute_huddle_sounds": false,
@@ -769,7 +800,8 @@ func Serve(ln net.Listener, sz Size) *Server {
 		s.addIdentity()
 	}
 	if sz.Gallery {
-		s.addGalleryConvs() // gallery.go
+		s.addGalleryConvs()  // gallery.go
+		s.addStretchyEmoji() // bkgallery_stretchy.go
 	}
 	if sz.ChannelLinks {
 		s.addChannelLinks() // channel_links.go
@@ -837,6 +869,9 @@ func Serve(ln net.Listener, sz Size) *Server {
 	if sz.GIFs > 0 {
 		s.addGIFWall() // gifs.go
 	}
+	if sz.Giant > 0 {
+		s.addGiantWall() // giant.go
+	}
 	if sz.AppPlans {
 		s.addAppPlans() // agents.go
 	}
@@ -845,6 +880,7 @@ func Serve(ln net.Listener, sz Size) *Server {
 	mux.HandleFunc("/img/", s.img)
 	mux.HandleFunc("/ws", s.ws)
 	mux.HandleFunc("/files-pri/", s.filesPri) // canvas exports (canvas.go)
+	mux.HandleFunc("/canvas/-/", s.quipCall)  // Quip's canvas calls (quip_endpoints.go)
 	mux.HandleFunc("/auth", s.authPage)       // the token page (auth_page.go)
 	mux.HandleFunc("/photos/", s.photosPage)  // users.preparePhoto's images (photo.go)
 	mux.HandleFunc("/", s.otherPage)          // any other page: logged, not found
@@ -860,6 +896,8 @@ func Serve(ln net.Listener, sz Size) *Server {
 
 // Close stops the server.
 func (s *Server) Close() error {
+	s.SendReconnectURLs(0)
+	s.AutoAway(0)
 	s.forget() // its state beside it, in every perServer map (perserver.go)
 	if s.srv == nil {
 		return nil
@@ -904,8 +942,12 @@ func Remote(url string, sz Size) *Server {
 	if !strings.HasSuffix(url, "/") {
 		url += "/"
 	}
-	return &Server{Size: sz, URL: url, Calls: map[string]*atomic.Int64{}, prefs: DefaultPrefs()}
+	return &Server{Size: sz, URL: url, Calls: map[string]*atomic.Int64{}, prefs: DefaultPrefs(), remote: true}
 }
+
+// IsRemote reports a Server Remote describes: its fixture's data (users,
+// messages) is in the other process, not here.
+func (s *Server) IsRemote() bool { return s.remote }
 
 // CallCount returns how often method was called.
 func (s *Server) CallCount(method string) int64 {
@@ -972,7 +1014,7 @@ func (s *Server) generate() {
 			}
 			return s.URL + "img/" + strconv.Itoa(px) + "x" + strconv.Itoa(px) + "/u" + strconv.Itoa(i) + ".png"
 		}
-		u := slack.User{ID: id, TeamID: TeamID, Name: handle, RealName: first + " " + last, TZ: "America/New_York",
+		u := slack.User{ID: id, TeamID: TeamID, Name: handle, RealName: first + " " + last, TZ: "America/New_York", Updated: FakeUpdated,
 			TZLabel: "Eastern Standard Time", TZOffset: -18000, Color: fmt.Sprintf("%06x", r.Intn(1<<24)),
 			Profile: slack.Profile{RealName: first + " " + last, DisplayName: handle, FirstName: first, LastName: last,
 				Title: title(word(2) + " " + word(3)), AvatarHash: hash,
@@ -1526,6 +1568,9 @@ func (s *Server) handle(method string, f url.Values, edge map[string]json.RawMes
 	if out, handled := s.handleNewBots(method, f); handled { // new_bots.go
 		return out
 	}
+	if out, handled := s.handleEmojiPacks(method, f); handled { // emoji_packs.go
+		return out
+	}
 	if out, handled := s.handleSystemDM(method, f); handled { // system_dm.go
 		return out
 	}
@@ -1620,6 +1665,12 @@ func (s *Server) handle(method string, f url.Values, edge map[string]json.RawMes
 	if out, handled := s.handleGroupDMs(method, f); handled { // groupdms.go
 		return out
 	}
+	if out, handled := s.handleContacts(method, f); handled { // contacts.go
+		return out
+	}
+	if out, handled := s.handleCalendar(method, f); handled { // calendar_events.go
+		return out
+	}
 	// the bench threads' replies: ahead of the switch, whose
 	// conversations.replies answers every other thread with none
 	if method == "conversations.replies" && s.Size.PluginBench {
@@ -1644,7 +1695,8 @@ func (s *Server) handle(method string, f url.Values, edge map[string]json.RawMes
 		}
 		return ok("channels", cs, "response_metadata", map[string]string{"next_cursor": ""})
 	case "client.counts":
-		var chans, ims []slack.CountEntry
+		// slack.CountEntry, with history_invalid when set (history_rewrite.go)
+		var chans, ims []any
 		s.convMu.Lock() // a leave or a join rewrites the list meanwhile
 		convs := append([]slack.Conversation(nil), s.convs...)
 		s.convMu.Unlock()
@@ -1682,9 +1734,9 @@ func (s *Server) handle(method string, f url.Values, edge map[string]json.RawMes
 			e = s.postedCount(c.ID, e) // count_posts.go: CountsFollowPosts
 			e.LastRead, e.HasUnreads, e.MentionCount = s.applyMark(c.ID, e.LastRead, e.Latest, e.HasUnreads, e.MentionCount)
 			if c.IsIM {
-				ims = append(ims, e)
+				ims = append(ims, s.countWithMutations(e))
 			} else {
-				chans = append(chans, e)
+				chans = append(chans, s.countWithMutations(e))
 			}
 		}
 		threads := map[string]any{"has_unreads": true, "mention_count": 2}
@@ -1913,7 +1965,7 @@ func (s *Server) handle(method string, f url.Values, edge map[string]json.RawMes
 		}
 		return map[string]any{"ok": false, "error": "app_not_found"}
 	case "emoji.list":
-		return ok("emoji", s.emoji)
+		return ok("emoji", s.withPackEmoji(s.emoji)) // the installed packs' too (emoji_packs.go)
 	case "client.getWebSocketURL":
 		ws := "ws" + strings.TrimPrefix(s.URL, "http") + "ws"
 		return ok("primary_websocket_url", ws, "fallback_websocket_url", ws, "routing_context", "fake")
@@ -1957,6 +2009,8 @@ func (s *Server) handle(method string, f url.Values, edge map[string]json.RawMes
 		return s.bulkLeave(f)
 	case "chat.deleteAttachment":
 		return s.deleteAttachment(f)
+	case "chat.removeFile":
+		return s.removeFileFromMessage(f)
 	case "chat.postMessage":
 		ts := fmt.Sprintf("%d.%06d", time.Now().Unix(), time.Now().Nanosecond()/1000)
 		msg := map[string]any{"type": "message", "ts": ts, "user": SelfID, "text": f.Get("text")}
@@ -1971,15 +2025,15 @@ func (s *Server) handle(method string, f url.Values, edge map[string]json.RawMes
 		}
 		return ok("ts", ts, "channel", f.Get("channel"), "message", msg)
 	case "edge/users/info":
-		var up map[string]int
+		var up map[string]int64
 		_ = json.Unmarshal(edge["updated_ids"], &up)
 		var res []any
-		for id := range up {
+		for id, stamp := range up {
 			if u, ok := s.systemDMUserJSON(id); ok { // system_dm.go: USLACK with the real answer's keys
 				res = append(res, u)
 				continue
 			}
-			if u, ok := s.userByID(id); ok {
+			if u, ok := s.userByID(id); ok && !conditionalMember(u, stamp) { // member_changes.go
 				res = append(res, u)
 			}
 		}
@@ -2133,6 +2187,21 @@ func (s *Server) handle(method string, f url.Values, edge map[string]json.RawMes
 }
 
 func (s *Server) userByID(id string) (slack.User, bool) {
+	u, ok := s.userByIDRaw(id)
+	if ok && u.Updated == 0 {
+		u.Updated = FakeUpdated // Slack's members always carry their updated stamp
+	}
+	return u, ok
+}
+
+// FakeUpdated is the updated stamp of a member the fake's tests never
+// changed (EditMember's are later).
+const FakeUpdated = 1762300000
+
+func (s *Server) userByIDRaw(id string) (slack.User, bool) {
+	if u, ok := s.editedUser(id); ok { // member_changes.go
+		return u, true
+	}
 	if id == SelfID {
 		return s.users[0], true
 	}
@@ -2140,6 +2209,9 @@ func (s *Server) userByID(id string) (slack.User, bool) {
 		if u.ID == id {
 			return u, true
 		}
+	}
+	if id == PromptAgentID { // prompt_agent.go
+		return s.promptAgentUser(), true
 	}
 	if s.Size.Identity {
 		for _, u := range s.identityUsers() {
@@ -2266,6 +2338,11 @@ func (s *Server) img(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if b, ct, ok := stretchImage(strings.TrimPrefix(r.URL.Path, "/img/")); ok { // stretchy emoji tiles (bkgallery_stretchy.go)
+		w.Header().Set("Content-Type", ct)
+		w.Write(b)
+		return
+	}
 	if b, ct, ok := gifImage(strings.TrimPrefix(r.URL.Path, "/img/")); ok { // animated GIFs and their stills (gifs.go)
 		w.Header().Set("Content-Type", ct)
 		w.Write(b)
@@ -2306,22 +2383,64 @@ func (s *Server) ws(w http.ResponseWriter, r *http.Request) {
 	// registered before hello: once the client is connected, Push reaches it
 	s.addSocket(c) // Push (canvas.go)
 	defer s.dropSocket(c)
-	_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"hello"}`))
+	defer s.dropPresenceSub(c) // presence_sub.go
+	s.newGatewayConnection()   // member_changes.go: no user_change subscriptions yet
+	said := make(chan struct{})
+	hello := func() {
+		// said first: a frame the client sends once it has hello is read
+		// after it, never counted as early
+		close(said)
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"hello"}`))
+	}
+	if hold := s.helloHold(); hold != nil { // HoldHello (member_changes.go)
+		go func() {
+			select {
+			case <-hold:
+				hello()
+			case <-ctx.Done():
+			}
+		}()
+	} else {
+		hello()
+	}
 	for {
 		_, data, err := c.Read(ctx)
 		if err != nil {
 			return
 		}
 		s.noteFrame(data)
-		var f struct {
-			Type string `json:"type"`
-			ID   int64  `json:"id"`
+		select {
+		case <-said:
+		default:
+			if s.earlyFrame(data) { // before hello: not taken
+				continue
+			}
 		}
-		if json.Unmarshal(data, &f) == nil && f.Type == "ping" && s.liveSocket(c) {
+		if rep := s.subscriptionReply(data); rep != nil { // member_changes.go
+			wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_ = c.Write(wctx, websocket.MessageText, rep)
+			cancel()
+			continue
+		}
+		var f struct {
+			Type   string   `json:"type"`
+			ID     int64    `json:"id"`
+			IDs    []string `json:"ids"`
+			Reason string   `json:"reason"`
+		}
+		if json.Unmarshal(data, &f) != nil {
+			continue
+		}
+		switch {
+		case f.Type == "tickle":
+			s.noteTickle(f.Reason) // AutoAway (presence.go)
+		case f.Type == "ping" && s.liveSocket(c):
 			b, _ := json.Marshal(map[string]any{"type": "pong", "reply_to": f.ID})
 			wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			_ = c.Write(wctx, websocket.MessageText, b)
 			cancel()
+		case f.Type == "presence_sub":
+			s.presenceSub(c, f.IDs) // presence_sub.go
 		}
 	}
 }

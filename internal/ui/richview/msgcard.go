@@ -9,6 +9,7 @@ import (
 	"gioui.org/font"
 	"gioui.org/layout"
 	"gioui.org/op"
+	"gioui.org/op/paint"
 	"gioui.org/unit"
 
 	"github.com/some-du6e/clack/internal/richtext"
@@ -39,10 +40,22 @@ func paintIconAt(ops *op.Ops, name string, r image.Rectangle, col color.NRGBA) {
 	icons.GetSlack(name)(gtx, unit.Dp(r.Dx()), col)
 }
 
+// paintArtAt paints the art name in r (its width square), at opacity
+// alpha (0 or 1: opaque).
+func paintArtAt(ops *op.Ops, name string, r image.Rectangle, alpha float32) {
+	gtx := layout.Context{Ops: ops, Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: layout.Exact(r.Size())}
+	defer op.Offset(r.Min).Push(ops).Pop()
+	if alpha > 0 && alpha < 1 {
+		defer paint.PushOpacity(ops, alpha).Pop()
+	}
+	icons.Art(gtx, name, r.Dx())
+}
+
 // addIcon adds an inline icon of px at the flow's position.
 func (l *lay) addIcon(name string, px int, k faceKey, col color.NRGBA, dc, tg int16) {
 	p0, p1 := l.plainAdd("")
-	l.items = append(l.items, item{kind: itImage, face: k, w: float32(px + 2*l.dp(1)), url: iconURL + name, size: px,
+	l.items = append(l.items, item{kind: itImage, face: k, w: float32(px + 2*l.dp(1)), edge: l.dpf(1), url: iconURL + name, size: px,
 		col: col, deco: dc, target: tg, p0: p0, p1: p1})
 }
 

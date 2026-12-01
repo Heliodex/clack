@@ -331,7 +331,11 @@ type base struct {
 	// messages' lone videos play in place, as in Slack's Threads, Unreads
 	// and Later views
 	mediaPane string
-	media     map[string]*viewMedia
+	// viewCtx is the view context Slack's list passes its messages
+	// (expandable.ViewThreads, …): their collapsible previews' keys end
+	// with it ("" where Clack hasn't matched the view's)
+	viewCtx string
+	media   map[string]*viewMedia
 	// bkView is this view's drawing of its messages' elements
 	// (blockkit.InView, elements.go)
 	bkView uint64
@@ -346,6 +350,23 @@ type base struct {
 	addTips map[string]*popups.TipState
 	// pillTips are the reaction pills' ReactionTips (reactions_slack.go)
 	pillTips map[string]*pillTip
+	// pillBtns are the reaction pills' buttons (handleReactionClick), by
+	// the bar's key and the group's name
+	pillBtns map[string]*widget.Clickable
+	// ctlPress and pillPress mark the frame of the last primary press on
+	// a body's link, mention, button or image, and on a reaction pill
+	// (content_menu.go pressedOn)
+	ctlPress, pillPress time.Time
+	// hand > 0 while a row draws bodies under its hand (handBody)
+	hand int
+	// rxnLocal are the viewer's reaction changes to messages the store
+	// doesn't hold, by ch/ts (reactions_local.go)
+	rxnMu    sync.Mutex
+	rxnLocal map[string][]rxnOp
+	// ownCopy, when set, reports whether the view draws its own copy of
+	// ch/ts though the store holds one (the Pins tab's pins.list copy:
+	// core swaps in only a timeline's), so its local changes stay
+	ownCopy func(ch, ts string) bool
 	// pv caches Activity's preview documents (activity_rows.go)
 	pv map[string]pvEntry
 	// vers caches msgVer per message copy (msgVerOf); vsrc is the
@@ -377,6 +398,10 @@ type base struct {
 }
 
 func newBase(h Host) base { return base{h: h, rich: richCache{}} }
+
+// newBaseIn is newBase for a view whose messages Slack's list passes
+// viewCtx.
+func newBaseIn(h Host, viewCtx string) base { return base{h: h, rich: richCache{}, viewCtx: viewCtx} }
 
 // frame refreshes per-frame state; call at the top of Layout.
 func (b *base) frame() {
@@ -888,6 +913,15 @@ func (b *base) avatar(gtx C, url string, size unit.Dp) D {
 	rad := avatarRadius(gtx, size)
 	sz := image.Pt(s, s)
 	if url != "" && b.h.Images() != nil {
+		if a := b.h.Core(); a != nil {
+			// a member's larger picture past 72 device pixels (core.AvatarAt),
+			// their 72px one while it loads
+			if big := a.AvatarAt(url, s); big != url {
+				if img, ok := b.h.Images().Get(big, s); ok {
+					return theme.Image(gtx, img, sz, rad)
+				}
+			}
+		}
 		if img, ok := b.h.Images().Get(url, s); ok {
 			return theme.Image(gtx, img, sz, rad)
 		}
@@ -1349,11 +1383,12 @@ func (d *debounce) dueVia(h Host, gtx C, wait time.Duration) (string, bool) {
 }
 
 // wake asks the host for a frame at a time: time.AfterFunc and
-// Host.Invalidate, once per time. An op.InvalidateCmd executed in the
-// middle of layout takes the router's immediate path and replays the
-// input no later handler has read yet, which loses clicks on whatever
-// lays out after the caller (overlay scrims, the secondary pane; the
-// composer's 11-17 bug).
+// Host.Invalidate, once per time. Until Gio patch 61 an op.InvalidateCmd
+// executed in the middle of layout took the router's immediate path and
+// replayed the input no later handler had read yet, which lost clicks on
+// whatever laid out after the caller (overlay scrims, the secondary pane;
+// the composer's 11-17 bug); it only records its wakeup now, and this
+// stays the views' way to ask.
 type wake struct {
 	mu      sync.Mutex
 	at      time.Time

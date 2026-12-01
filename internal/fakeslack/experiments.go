@@ -80,16 +80,25 @@ func AccountExperimentGroups() map[string]string {
 // of its sidebar set, so tests and shots run as the account does; tests
 // flip one with core's SetExperimentGroup.
 var accountExperiments = map[string]string{
-	"canvas_table_of_contents":    "on",
-	"canvas_blockquote_layout":    "on",
-	"canvas_comment_only_mode":    "on",
-	"slackified_checkbox":         "on",
-	"lists_file_backed_templates": "on",
-	"lists_export_enrichment":     "on",
-	"lists_grid_todos":            "on",
+	"data_visualization_copy_image": "on", // a chart's Copy as image (popups/chart_menu.go)
+	"canvas_table_of_contents":      "on",
+	"canvas_blockquote_layout":      "on",
+	"canvas_comment_only_mode":      "on",
+	"slackified_checkbox":           "on",
+	"lists_file_backed_templates":   "on",
+	"lists_export_enrichment":       "on",
+	"lists_grid_todos":              "on",
 	// email files draw as FileEmailV2 (core.ExpNewEmailRendering): the
 	// account's group, recorded in core/testdata/account_experiments.json
 	"new_email_rendering": "on",
+	// the Activity All badge's kinds (core/activity_badges.go): to-dos
+	// and system alerts count
+	"lists_monster_step":        "on",
+	"generic_system_user_alert": "on",
+	// /feedback's dialog and its note (composer/slash_local.go,
+	// popups/user_feedback.go): the account's groups
+	"slash_feedback_in_modal":      "on",
+	"slash_feedback_modal_warning": "on",
 }
 
 // withAccountExperiments adds accountExperiments to an

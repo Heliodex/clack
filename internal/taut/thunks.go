@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -503,11 +504,22 @@ type obj map[string]json.RawMessage
 // {id, viewType, params}), "" for a view Clack doesn't route to.
 func navigateLink(o obj) string {
 	var params struct {
-		ThreadID string `json:"threadId"`
+		ThreadID  string `json:"threadId"`
+		ParentTab string `json:"parentTab"`
+		TabID     string `json:"tabId"`
 	}
 	_ = json.Unmarshal(o["params"], &params)
 	id := o.str("id")
 	q := url.Values{}
+	// a view in one of a channel's header tabs (Slack's inChannelTab and
+	// toChannelTab: a canvas, a list, Files, Pins, its messages as
+	// "channel"; ChatTabs comes back to the one a channel had open): the
+	// channel's tab link, as getChannelTabPermalink opens that tab
+	if vt := o.str("viewType"); vt != "Thread" && params.TabID != "" && channelIDPattern.MatchString(params.ParentTab) {
+		q.Set("id", params.ParentTab)
+		q.Set("tab", params.TabID)
+		return "slack://channel?" + q.Encode()
+	}
 	switch o.str("viewType") {
 	case "Channel":
 		if id == "" {
@@ -534,6 +546,9 @@ func navigateLink(o obj) string {
 	}
 	return ""
 }
+
+// channelIDPattern is a conversation id (ChatTabs' channelPattern).
+var channelIDPattern = regexp.MustCompile(`^[CDG][A-Z0-9]+$`)
 
 func argObj(args []json.RawMessage) obj {
 	o := obj{}
@@ -597,7 +612,10 @@ func (tt *thunkTable) installDefaults() {
 			if args.File.Name == "" && len(args.File.Data) == 0 {
 				return nil, errors.New("no file to upload")
 			}
-			up, err := t.app.PrepareUpload(ctx, core.UploadFile{Name: args.File.Name, Title: args.File.Name, Data: args.File.Data}, nil)
+			// UploadQueue's: the File's subtype goes up with it (a name
+			// recording's slack_name_pronunciation), its duration and
+			// audio_wave_samples don't (taut.File)
+			up, err := t.app.PrepareUpload(ctx, core.UploadFile{Name: args.File.Name, Title: args.File.Name, Data: args.File.Data, Type: args.File.UploadType(), Subtype: args.File.Subtype}, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -879,14 +897,23 @@ func (r *appRef) apiCall(ctx context.Context, a []json.RawMessage) (any, error) 
 		var out json.RawMessage
 		err = r.t.app.C.CallMultipartFile(ctx, req.Method, vals, slack.MultipartFile{Field: f.Field, Name: f.File.Name, Type: f.File.Type, Data: f.File.Data}, &out)
 	}
+	return lastTry("apiCall", last, tries, err)
+}
+
+// lastTry is a call's last request, whole, for JS to settle the call from
+// as Slack's request settles (apiCallSettle, flannelSettle): {attempts,
+// status, reqId, retryAfter, body}, status being the HTTP status,
+// "TIMEOUT" (no answer within RequestTimeout) or 0 (no answer). last is
+// nil when nothing went out: the backoff guard answered with the failure
+// it holds (Slack would have sent it again, and been answered the same),
+// whose try it is then, or Clack refused to send it, which rejects with
+// err.
+func lastTry(what string, last *slack.Attempt, tries int, err error) (map[string]any, error) {
 	if last == nil {
-		// nothing went out: the backoff guard answered with the failure
-		// it holds (Slack would have sent it again, and been answered the
-		// same), or Clack refused to send it
 		at, ok := slack.AttemptOf(err)
 		if !ok {
 			if err == nil {
-				err = errors.New("taut: apiCall: no request was sent")
+				err = errors.New("taut: " + what + ": no request was sent")
 			}
 			return nil, err
 		}

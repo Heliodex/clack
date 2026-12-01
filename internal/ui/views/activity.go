@@ -34,11 +34,13 @@ import (
 	"gioui.org/widget"
 
 	"github.com/some-du6e/clack/internal/core"
+	"github.com/some-du6e/clack/internal/expandable"
 	"github.com/some-du6e/clack/internal/i18n"
 	"github.com/some-du6e/clack/internal/ui/chanent"
 	"github.com/some-du6e/clack/internal/ui/ctxclick"
 	"github.com/some-du6e/clack/internal/ui/hovercard"
 	"github.com/some-du6e/clack/internal/ui/icons"
+	"github.com/some-du6e/clack/internal/ui/messages"
 	"github.com/some-du6e/clack/internal/ui/popups"
 	"github.com/some-du6e/clack/internal/ui/richview"
 	"github.com/some-du6e/clack/internal/ui/slackc"
@@ -175,10 +177,19 @@ type actRow struct {
 	check widget.Clickable // the triage row's checkbox (RowCheckbox)
 	bar   widget.Clickable // hover area of the action bar
 	btns  [actBtnCount]widget.Clickable
-	ctx   struct{} // the row's context-menu press target
-	d     actDesc
-	built bool
-	gen   uint64 // i18n.Gen d was described in
+	// btnTips are the buttons' tooltips (MessageActionButton's label);
+	// menu is the More actions menu the bar opened, which holds the bar
+	// up while it is open (ActionsOverflowMenu's setActionsVisible)
+	btnTips [actBtnCount]popups.TipState
+	menu    interface{ Dismissed() bool }
+	// clickLater is a click whose press came in the same frame, decided
+	// in the next (ControlledClick's marks are this frame's layout's)
+	clickLater, clickSplit bool
+	clickFrame             uint64   // the frame it came in (frameNo)
+	ctx                    struct{} // the row's context-menu press target
+	d                      actDesc
+	built                  bool
+	gen                    uint64 // i18n.Gen d was described in
 
 	// This frame's row context, read by the Slack boundaries
 	// (ActivityItem and its parts) through method expressions.
@@ -290,6 +301,10 @@ type Activity struct {
 	plusX int
 	seg   [2]widget.Clickable
 	dense bool
+	// frameAt and frameN count the frames the view laid out, for a host
+	// without a frame count (frameNo)
+	frameAt time.Time
+	frameN  uint64
 	// superNarrow is ActivityList's isSuperNarrowDense this frame (eH: the
 	// list's width under 625px; never in the peek, which has no column
 	// width): the list's --super_narrow_dense, the Dense row on two lines.
@@ -342,6 +357,7 @@ type Activity struct {
 	kbFocused, kbMode bool
 	focusKey          string
 	lastUndo          *actUndo
+	focusList         bool // the list takes the focus at its next draw (FocusList, openStep)
 
 	// Live updates (activity_live.go): the newest unread entry the
 	// "New activity" banner announces.
@@ -423,6 +439,9 @@ type Activity struct {
 	freshMu  sync.Mutex
 	fresh    actAnswered
 
+	// pending is the marks whose writes are out (activity_marks.go)
+	pending actPending
+
 	// Reminder rows' saved items (saved.get), by compound key: known,
 	// non-existent, asked for; the files reminder footers name.
 	saved      map[string]core.SavedItem
@@ -497,7 +516,8 @@ type Activity struct {
 // NewActivity builds the Activity view; it loads on first Layout.
 func NewActivity(h Host) *Activity {
 	v := &Activity{
-		base:     newBase(h),
+		// its rows' expandables: the page's wS({id: ACTIVITY_PAGE})
+		base:     newBaseIn(h, expandable.ViewActivityPage),
 		tabs:     newTabs(actTabLabels...),
 		query:    newSearchIn(nsActivity, "Type to filter"), // ActivityFilterSearch
 		rows:     map[string]*actRow{},
@@ -637,6 +657,22 @@ func (v *Activity) watchItems() {
 				}
 				continue
 			}
+			if ev.Type == "thread_read" || ev.Type == "marked" {
+				// a thread's last read (thread_marked, the viewer's
+				// subscriptions.thread.mark) or a conversation's
+				// (channel_marked, conversations.mark): its rows up to it
+				// are read now, in order with the entries around it
+				// (activity_marks.go)
+				if ev.Channel != "" && ev.TS != "" {
+					v.notes.mu.Lock()
+					v.notes.items = append(v.notes.items, actPatch{read: &actReadUpTo{ch: ev.Channel, thread: ev.ThreadTS, cursor: ev.TS, gen: ev.BadgesGen}})
+					v.notes.mu.Unlock()
+					if shown {
+						v.h.Invalidate()
+					}
+				}
+				continue
+			}
 			if ev.Type != "activity" {
 				continue
 			}
@@ -735,7 +771,11 @@ func (v *Activity) applyPatches() {
 			p.Items = kept
 		}
 		for _, in := range items {
-			if in.zero {
+			if in.fn != nil {
+				in.fn()
+			} else if in.read != nil {
+				v.readUpTo(p, *in.read) // activity_marks.go
+			} else if in.zero {
 				v.readAllLocal(p)
 			} else {
 				v.liveUpsert(p, in.it) // activity_live.go
@@ -1615,6 +1655,21 @@ func (v *Activity) OpenedItem() string {
 	return ""
 }
 
+// PaneThread is the thread the view's own pane draws beside the inbox
+// (pane: the persistent detail panel, Slack's Primary view on the
+// Activity tab), "" ts while it draws none: no item, a channel's, a
+// file's (paneFileOf), or an item opened as a secondary view
+// (openSecondary under activity_inbox_remove_persistent_detail_panel).
+func (v *Activity) PaneThread() (channel, ts string) {
+	if !v.paneInView() || v.sel.Channel == "" || v.selDesc.thread == "" {
+		return "", ""
+	}
+	if fid, wait := v.paneFileOf(); fid != "" || wait {
+		return "", ""
+	}
+	return v.sel.Channel, v.selDesc.thread
+}
+
 // unreadsSel is the opened row's key while Unreads is on ("" otherwise),
 // the one read row its list keeps.
 func (v *Activity) unreadsSel() string {
@@ -2276,6 +2331,9 @@ func (v *Activity) row(gtx C, it *core.ActivityItem, i int) D {
 	// newest copy Activity has (activity_msgs.go)
 	v.pollLists(it)
 	it = v.rowItem(r, it)
+	if actRowGone(it, r.msgGone) {
+		return D{} // the item renders null (actRowGone)
+	}
 	if r.built && r.dSrc != r.liSrc {
 		// a newer copy than the row was described from: its text and
 		// marks follow in this frame
@@ -2294,7 +2352,30 @@ func (v *Activity) row(gtx C, it *core.ActivityItem, i int) D {
 	// marks the row read and doesn't open it (ControlledClick skips a
 	// BUTTON target)
 	onActions := v.agentActionsClicked(gtx, r)
+	// a deferred click is the next frame's to decide, and only its: a row
+	// not laid out then (scrolled off, the page changed) drops it
+	// (a row laid out again in its click's frame leaves it be)
+	late, split := false, v.splitClick()
+	if fn := v.frameNo(gtx); r.clickLater && fn != r.clickFrame { // a later frame (the view may lay out twice a frame: the peek)
+		late, r.clickLater = fn == r.clickFrame+1, false
+		if late {
+			split = r.clickSplit // the click's own frame's
+		}
+	}
 	clicked := r.click.Clicked(gtx) && !onActions
+	if h := r.click.History(); clicked && len(h) > 0 && h[len(h)-1].Start.Equal(gtx.Now) {
+		// pressed and released in this frame: what took the press (a
+		// pill, a link) marks it as this frame lays the row out, so the
+		// click is decided in the next, with this frame's modifiers
+		r.clickLater, r.clickSplit, r.clickFrame, clicked = true, split, v.frameNo(gtx), false
+		gtx.Execute(op.InvalidateCmd{})
+	}
+	clicked = clicked || late
+	if clicked && (pressedOn(&r.click, v.ctlPress) || pressedOn(&r.click, v.pillPress)) {
+		// ControlledClick: a link, mention, button or reaction pill took
+		// the click (content_menu.go)
+		clicked = false
+	}
 	if onActions && v.isUnread(it, key) {
 		v.markRead(it, key)
 	}
@@ -2305,7 +2386,7 @@ func (v *Activity) row(gtx C, it *core.ActivityItem, i int) D {
 		// it); the list's focus moves to it
 		v.focusKey = key
 		switch {
-		case v.splitOpen(it, key): // a split modifier click (activity_split.go)
+		case v.splitOpenIf(split, it, key): // a split modifier click (activity_split.go)
 		case v.selOK && v.selKey == key:
 			v.selOK = false
 			v.closeSecondary()
@@ -2330,7 +2411,9 @@ func (v *Activity) row(gtx C, it *core.ActivityItem, i int) D {
 		case actBtnRestore:
 			v.unclear(it, key)
 		case actBtnMore:
-			v.actMenuOpen(v.pointerAt(), *it, key, unread)
+			// ActionsOverflowMenu: a 300px menu at the button's
+			// bottom-right, 6px below it, holding the bar up while open
+			r.menu = v.actMenuAt(v.btnRect(gtx, &r.btns[b]), *it, key, unread)
 		case actBtnComplete:
 			v.markComplete(it)
 		case actBtnReschedule:
@@ -2432,7 +2515,10 @@ func (v *Activity) row(gtx C, it *core.ActivityItem, i int) D {
 			break
 		}
 	}
-	if (sel || focused || r.click.Hovered() || r.bar.Hovered()) && !v.underSticky(gtx, i) {
+	if r.menu != nil && r.menu.Dismissed() {
+		r.menu = nil // onPopoverClose: setActionsVisible(false)
+	}
+	if (sel || focused || r.click.Hovered() || r.bar.Hovered() || r.menu != nil) && !v.underSticky(gtx, i) {
 		// activity_multi_line_row_content__actions_toggle, inside the
 		// content box (the container's 12px padding): top 2px,
 		// translateY(-100%), above the row; --firstEntry (the row after
@@ -2559,7 +2645,10 @@ func (r *actRow) itemBody(gtx C, st slackc.Styled, sel bool) D {
 		pointerCursor(gtx)
 		gtx.Constraints.Min.X = gtx.Constraints.Max.X
 		m := op.Record(gtx.Ops)
-		dims := v.rowContent(gtx, r)
+		// the item is cursor: pointer (.p-activity_ia4_page__item:hover,
+		// .activity_row_content_container), every kind's body under the
+		// hand (handBody)
+		dims := v.handBody(gtx, func(gtx C) D { return v.rowContent(gtx, r) })
 		call := m.Stop()
 		rect := image.Rectangle{Max: dims.Size}
 		bg := v.p.ReadFill
@@ -2739,9 +2828,9 @@ func (r *actRow) preview(gtx C, lines int) D {
 		return D{}
 	}
 	if !st.Active() {
-		return r.v.msgBodySub(gtx, r.msg(), !r.unread, lines, "")
+		return r.v.msgBodySub(gtx, r.msg(), !r.unread, lines, "", r.inertPreview())
 	}
-	return st.Wrap(gtx, func(gtx C) D { return r.v.msgBodySub(gtx, r.msg(), !r.unread, lines, "") })
+	return st.Wrap(gtx, func(gtx C) D { return r.v.msgBodySub(gtx, r.msg(), !r.unread, lines, "", r.inertPreview()) })
 }
 
 func (v *Activity) choose(it *core.ActivityItem, key string, r *actRow) {
@@ -2832,14 +2921,16 @@ func (v *Activity) setRead(key string, read bool, item core.ActivityItem, fail s
 	prev, had := v.override[key]
 	v.override[key] = read
 	v.dirty = true
-	v.write(fail, func(ctx context.Context, c *core.App) error { return write(ctx, c, item) }, func() {
+	// a mark the realtime entries meanwhile can't undo (activity_marks.go)
+	id := v.pending.record(key, !read, item.FeedTS)
+	v.writeThen(fail, func(ctx context.Context, c *core.App) error { return write(ctx, c, item) }, func() {
 		if had {
 			v.override[key] = prev
 		} else {
 			delete(v.override, key)
 		}
 		v.dirty = true
-	})
+	}, func() { v.pending.clear(key, id) })
 }
 
 // markAllRead is select-all's "Mark as read": the whole inbox at once
@@ -2869,8 +2960,9 @@ func (v *Activity) markAllRead() {
 		v.override[k] = true
 	}
 	v.dirty = true
+	ended := v.recordMarks(keys, items, false) // markItemsAsReadOrUnread's pending marks (activity_marks.go)
 	all := !v.filtered() && !v.showCleared
-	v.write("Couldn’t mark as read: ", func(ctx context.Context, c *core.App) error {
+	v.writeThen("Couldn’t mark as read: ", func(ctx context.Context, c *core.App) error {
 		if all {
 			return c.MarkAllActivityRead(ctx, "all")
 		}
@@ -2884,7 +2976,7 @@ func (v *Activity) markAllRead() {
 			}
 		}
 		v.dirty = true
-	})
+	}, ended)
 }
 
 // clear archives an item (activity.archive): it leaves the inbox at once
@@ -2941,21 +3033,39 @@ func (v *Activity) unclear(it *core.ActivityItem, key string) {
 // toasts and runs revert on the UI goroutine. Writes run one at a time so
 // Clear then Undo reach Slack in that order.
 func (v *Activity) write(fail string, f func(context.Context, *core.App) error, revert func()) {
+	v.writeThen(fail, f, revert, nil)
+}
+
+// writeThen is write, with after run on the UI goroutine once f answered
+// (failed or not): the end of a pending mark (activity_marks.go). With an
+// after, the answer (revert, then after) is applied in order with the
+// realtime entries (applyPatches): one that came before the answer still
+// meets the mark, and one after it the reverted state.
+func (v *Activity) writeThen(fail string, f func(context.Context, *core.App) error, revert, after func()) {
 	c := v.h.Core()
 	go func() {
 		v.wmu.Lock()
 		defer v.wmu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if err := f(ctx, c); err != nil {
-			v.notes.mu.Lock()
-			if fail != "" {
-				v.notes.msgs = append(v.notes.msgs, fail+friendlyErr(err))
-			}
-			v.notes.fns = append(v.notes.fns, revert)
-			v.notes.mu.Unlock()
-			v.h.Invalidate()
+		err := f(ctx, c)
+		if err == nil && after == nil {
+			return
 		}
+		v.notes.mu.Lock()
+		if err != nil && fail != "" {
+			v.notes.msgs = append(v.notes.msgs, fail+friendlyErr(err))
+		}
+		switch {
+		case after == nil:
+			v.notes.fns = append(v.notes.fns, revert)
+		case err != nil:
+			v.notes.items = append(v.notes.items, actPatch{fn: func() { revert(); after() }})
+		default:
+			v.notes.items = append(v.notes.items, actPatch{fn: after})
+		}
+		v.notes.mu.Unlock()
+		v.h.Invalidate()
 	}()
 }
 
@@ -3028,6 +3138,8 @@ type actNotes struct {
 type actPatch struct {
 	it   core.ActivityItem
 	zero bool
+	read *actReadUpTo // a thread or conversation read (activity_marks.go)
+	fn   func()       // a mark's write answered (writeThen)
 }
 
 func (n *actNotes) add(h Host, s string) {
@@ -3623,11 +3735,14 @@ func (v *Activity) actBody(gtx C, r *actRow, lines int, col color.NRGBA) D {
 		return v.para(gtx, 15, 22, wReg, col, lines, d.body)
 	}
 	if r.msg() == nil {
-		if r.it.Channel == "" || r.msgGone {
+		if r.it.Channel == "" || r.msgGone || v.gaveUp(r.it) {
 			// ActivityRowContentDetails draws no body for a message the
 			// store doesn't have (deleted since: activity_msgs.go; or none
 			// at all: isNonExistent, MsgGone), the shimmer only for one
-			// it's still fetching (isUnknown)
+			// it's still fetching (isUnknown). One whose fetches failed
+			// until core gave up (MessageGaveUp) isn't deleted: its row
+			// stays, with no body and no skeleton for ever, until an
+			// answer brings the message
 			return D{}
 		}
 		return v.shimmerLine(gtx, 240)
@@ -3799,10 +3914,10 @@ func (v *Activity) hoverBar(gtx C, r *actRow, unread bool, rowW, y, right int) {
 						return D{Size: image.Pt(d.Size.X+gtx.Dp(12), d.Size.Y)}
 					case actBtnReschedule:
 						if _, loading, _ := v.reminderSaved(r.it); loading {
-							return v.iconButton(gtx, &r.btns[b], icons.Slack(icon), 32, 18, v.p.Muted) // isDisabled
+							return v.actActionBtn(gtx, r, b, icon, true) // isDisabled
 						}
 					}
-					return v.iconButton(gtx, &r.btns[b], icons.Slack(icon), 32, 18, v.p.Text)
+					return v.actActionBtn(gtx, r, b, icon, false)
 				}))
 			}
 			row(g, layout.Middle, ch...)
@@ -3811,10 +3926,107 @@ func (v *Activity) hoverBar(gtx C, r *actRow, unread bool, rowW, y, right int) {
 	})
 }
 
+// actActionBtn is one of the bar's MessageActionButtons
+// (.c-message_actions__button: 32px, radius 8, 18px icon): the icon in
+// foreground_max_solid, on hover in primary_foreground over
+// foreground_min at 4%, as a channel's toolbar buttons; disabled
+// foreground_mid at 30% and no hover. Its tooltip is its label, above it.
+// It has no pressed or open look (Slack's has none: :active only lifts
+// its z-index).
+func (v *Activity) actActionBtn(gtx C, r *actRow, b actBtn, icon string, disabled bool) D {
+	c := &r.btns[b]
+	fg, hfg, hbg := rgb(0x616061), rgb(0x1d1c1d), argb(0x0a1d1c1d)
+	if v.th.Dark {
+		fg, hfg, hbg = rgb(0xababad), rgb(0xd1d2d3), argb(0x0ae8e8e8)
+	}
+	if disabled {
+		fg = argb(0x4d1d1c1d)
+		if v.th.Dark {
+			fg = argb(0x4de8e8e8)
+		}
+	}
+	d := c.Layout(gtx, func(gtx C) D {
+		s := gtx.Dp(32)
+		col := fg
+		if !disabled {
+			pointerCursor(gtx)
+			if c.Hovered() {
+				rrect(gtx, image.Rect(0, 0, s, s), gtx.Dp(8), hbg)
+				col = hfg
+			}
+		}
+		g := gtx
+		g.Constraints = layout.Exact(image.Pt(s, s))
+		layout.Center.Layout(g, func(gtx C) D { return v.icon(gtx, icons.Slack(icon), 18, col) })
+		return D{Size: image.Pt(s, s)}
+	})
+	_, label := actBtnIcon(b)
+	popups.Tooltip(gtx, v.th, &r.btnTips[b], c.Hovered() && r.menu == nil, d.Size, popups.Above, label, "")
+	return d
+}
+
+// btnRect is c's 32px button in window coordinates, from its last press
+// (the pointer, less where on the button it was).
+func (v *Activity) btnRect(gtx C, c *widget.Clickable) image.Rectangle {
+	at := v.pointerAt()
+	if h := c.History(); len(h) > 0 {
+		at = at.Sub(h[len(h)-1].Position)
+	}
+	s := gtx.Dp(32)
+	return image.Rectangle{Min: at, Max: at.Add(image.Pt(s, s))}
+}
+
+// frameNo is the window's frame being laid out (the host's FrameSeq),
+// for a deferred row click (clickLater): its next frame decides it,
+// however long that frame took to come, and a frame that doesn't lay the
+// row out drops it. A host without a frame count: the frames this view
+// laid out (by gtx.Now; the peek's second layout of a frame is the same
+// frame).
+func (v *Activity) frameNo(gtx C) uint64 {
+	if fc, ok := v.h.(frameCounter); ok {
+		return fc.FrameSeq()
+	}
+	if !gtx.Now.Equal(v.frameAt) {
+		v.frameAt, v.frameN = gtx.Now, v.frameN+1
+	}
+	return v.frameN
+}
+
+// gaveUp reports whether core stopped fetching the row's message after
+// its fetches failed (core.MessageGaveUp).
+func (v *Activity) gaveUp(it *core.ActivityItem) bool {
+	k, _, ok := actMsgRef(it)
+	c := v.h.Core()
+	return ok && c != nil && c.MessageGaveUp(k.ch, k.ts)
+}
+
+// actRowGone is Slack's item components returning null for a message
+// that is no more: a mention's (ActivityAtMention and its kin: !a || W)
+// and a reaction's (ActivityReaction: !v || N) when the message is
+// isNonExistent (messages.list had none, or a fetch gave up online:
+// gone), a tombstone, or moderated or thread_hidden (r34X V). A thread's
+// row stays for its latest reply (it draws no body then); its own
+// message, the first unread reply, takes the entry out when deleted.
+func actRowGone(it *core.ActivityItem, gone bool) bool {
+	if it.Type != "message_reaction" && !actMentionType(it.Type) {
+		return false
+	}
+	if gone {
+		return true
+	}
+	m := it.Msg
+	return m != nil && (m.Tombstone || m.Subtype == "tombstone" || m.Subtype == "moderated" || m.Subtype == "thread_hidden")
+}
+
 // pointerAt is where the pointer is, for menus opened from a press.
 func (v *Activity) pointerAt() image.Point {
 	if pp, ok := v.h.(interface{ PointerPos() image.Point }); ok {
 		return pp.PointerPos()
+	}
+	if theme.WindowPointer != nil { // the ui root's, for a host without one
+		if p, ok := theme.WindowPointer(); ok {
+			return p
+		}
 	}
 	return image.Point{}
 }
@@ -4181,56 +4393,67 @@ func (b *base) actPaneBody(gtx C, m *core.Message) D {
 	if len(m.Doc.Blocks) == 0 {
 		return b.body(gtx, m.Doc, m.Text, 0)
 	}
-	return b.richDoc(gtx, "pane:"+m.Channel+"/"+m.TS, b.msgVerOf(m), m.Doc, richview.Options{Edited: m.DisplaysEdited(), Muted: m.System}, 0)
+	// the message's identity (its Block Kit cards act on it: an event's
+	// RSVP and Copy, MessageTruncatedBlocks' channelId and messageTs) and
+	// sender: its previews' expandables (the Pins tab's BasePinnedMessage
+	// draws MessageFiles with the msg)
+	o := richview.Options{Edited: m.DisplaysEdited(), Muted: m.System, Channel: m.Channel, TS: m.TS, Sender: m.User, ViewContext: b.viewCtx}
+	return b.richDoc(gtx, "pane:"+m.Channel+"/"+m.TS, b.msgVerOf(m), m.Doc, o, 0)
 }
 
-// actPill is one reaction: 24px pill, 16px emoji, 11px bold count; blue
-// tint and border when the viewer reacted.
-func (b *base) actPill(gtx C, r *core.Reaction) D {
+// actPill is one reaction group's native pill (Reaction unpatched): a
+// 24px pill, the group's 16px emoji (ten, then "…"), the 11px bold count;
+// blue tint and border when the viewer reacted, the hover ring when hov.
+func (b *base) actPill(gtx C, m *core.Message, g messages.ReactionGroup, self, hov bool) D {
+	a := &actReact{b: b, m: m, g: g}
 	h := gtx.Dp(24)
-	cnt := strconv.Itoa(r.Count)
-	tw := b.th.Measure(gtx, 11, wBold, cnt)
-	es := gtx.Dp(16)
-	padL, gap, padR := gtx.Dp(6), gtx.Dp(4), gtx.Dp(8)
-	w := padL + es + gap + tw + padR
-	_, fg := b.actPillColors(r)
-	b.actPillBox(gtx, r, image.Pt(w, h))
-	st := op.Offset(image.Pt(padL, (h-es)/2)).Push(gtx.Ops)
-	b.emojiImg(gtx, r.URL, 16)
+	padL, padR := gtx.Dp(6), gtx.Dp(8)
+	rec := op.Record(gtx.Ops)
+	cg := gtx
+	cg.Constraints = layout.Constraints{Max: image.Pt(max(gtx.Constraints.Max.X-padL-padR, 0), h)}
+	cd := a.content(cg, slackc.Styled{})
+	call := rec.Stop()
+	size := image.Pt(padL+cd.Size.X+padR, h)
+	b.actPillBoxStyled(gtx, self, hov, size, slackc.Styled{})
+	st := op.Offset(image.Pt(padL, 0)).Push(gtx.Ops)
+	call.Add(gtx.Ops)
 	st.Pop()
-	st = op.Offset(image.Pt(padL+es+gap, 0)).Push(gtx.Ops)
-	g := gtx
-	g.Constraints = layout.Exact(image.Pt(tw, h))
-	layout.W.Layout(g, func(gtx C) D { return b.label(gtx, 11, wBold, fg, cnt) })
-	st.Pop()
-	return D{Size: image.Pt(w, h)}
+	return D{Size: size}
 }
 
 // actPillColors are a pill's fill and text: blue when the viewer reacted.
-func (b *base) actPillColors(r *core.Reaction) (bg, fg color.NRGBA) {
-	if r.Self {
+func (b *base) actPillColors(self bool) (bg, fg color.NRGBA) {
+	if self {
 		return argb(0x1a1d9bd1), b.p.Link
 	}
 	return b.p.Chip, b.p.Muted
 }
 
-// actPillBox draws a pill's rounded fill (and the reacted border) at size.
-func (b *base) actPillBox(gtx C, r *core.Reaction, size image.Point) {
-	b.actPillBoxStyled(gtx, r, size, slackc.Styled{})
-}
-
-// actPillBoxStyled is actPillBox for the pill styled st: a rule's
-// background replaces the fill and its box-shadow the reacted border
-// (OwlMode rings every pill in its colour), painted once by st's
-// WrapRounded; filled here again, a translucent one showed twice as
-// strong.
-func (b *base) actPillBoxStyled(gtx C, r *core.Reaction, size image.Point, st slackc.Styled) {
+// actPillBoxStyled draws a pill's rounded fill (and the reacted border)
+// at size, for the pill styled st: a rule's background replaces the fill
+// and its box-shadow the border (OwlMode rings every pill in its colour),
+// painted once by st's WrapRounded; filled here again, a translucent one
+// showed twice as strong. Hovered (.c-reaction:hover) a pill the viewer
+// didn't react with is the add button's hover: no fill, a 1px ring
+// (box-shadow 0 0 0 1px otl-pry); a reacted one keeps its look
+// (.c-reaction--reacted:hover).
+func (b *base) actPillBoxStyled(gtx C, self, hov bool, size image.Point, st slackc.Styled) {
 	rect := image.Rectangle{Max: size}
-	bg, _ := b.actPillColors(r)
+	bg, _ := b.actPillColors(self)
+	if hov && !self {
+		if !st.Has("box-shadow") {
+			hb := rgb(0x7c7a7f)
+			if b.th.Dark {
+				hb = argb(0x4de8e8e8)
+			}
+			border(gtx, rect, size.Y/2, max(1, gtx.Dp(1)), hb)
+		}
+		return
+	}
 	if !st.Has("background-color") {
 		rrect(gtx, rect, size.Y/2, bg)
 	}
-	if r.Self && !st.Has("box-shadow") {
+	if self && !st.Has("box-shadow") {
 		border(gtx, rect, size.Y/2, max(1, gtx.Dp(1)), rgb(0x1d9bd1))
 	}
 }

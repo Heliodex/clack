@@ -158,6 +158,18 @@ type Options struct {
 	// PickFiles shows the native file picker for <input type=file> (nil:
 	// file inputs do nothing). Return nil, nil on cancel.
 	PickFiles func(accept string, multiple bool) ([]jsrt.PickedFile, error)
+	// Media plays the page's <audio> and <video> elements (jsrt's
+	// Options.Media): Slack's sound playback (PlaySound) and whatever a
+	// plugin plays. nil: play() rejects, and PlaySound reports false.
+	Media jsrt.MediaHost
+	// SoundFailed is called (on its own goroutine) with a sound PlaySound
+	// asked for that the page's sound playback couldn't play (a plugin
+	// swapped in a file Clack can't decode): the caller plays it itself.
+	SoundFailed func(url string)
+	// Audio decodes and encodes the page's audio (jsrt's Options.Audio):
+	// decodeAudioData and MediaRecorder, which CustomNameRecording reads
+	// and converts the file it uploads with. nil: neither works.
+	Audio jsrt.AudioHost
 	// TaskTimeout bounds one JS task (jsrt's Options.Timeout).
 	TaskTimeout time.Duration
 	// LifecycleTimeout is the start/stop limit (Taut: 5 s).
@@ -181,6 +193,13 @@ type Taut struct {
 
 	mu      sync.Mutex
 	startMu sync.Mutex // held while a runtime starts (ensureRuntime)
+	// dirMu: a write into dir that a plugin's register makes after its JS
+	// call (its cached metadata, a migrated config) holds it for reading
+	// and checks closed first (whileOpen); Close takes it once after
+	// setting closed, so nothing a register wrote lands after Close returns
+	// (a register past ensureRuntime when Close came wrote its meta.json
+	// after: the flakes-1122d review)
+	dirMu   sync.RWMutex
 	rt      *runtime
 	rtErr   error
 	plugins map[string]*plugin
@@ -206,6 +225,7 @@ type Taut struct {
 	stopWatch chan struct{}
 	watchOnce sync.Once
 	closed    atomic.Bool
+	detached  atomic.Bool // Detach: the UI let go of it
 }
 
 // New loads config.json, user.css and the installed plugins' metadata. If
@@ -312,6 +332,17 @@ func (t *Taut) Close() error {
 	}
 	defer huddles.Delete(t) // its huddle state beside it (huddle.go)
 	defer t.closeSubscribers()
+	// a start already under way finishes first: it holds startMu, and t.rt
+	// is nil until it ends, so this read none and returned while the boot
+	// went on writing its bytecode into CacheDir and then kept a live
+	// runtime on a closed Taut (TestPatchedReactionPillLikeNative's skip
+	// closed one mid-start: "TempDir RemoveAll cleanup: directory not
+	// empty", invalidate-relatives' full-test 45057092647). Started after
+	// closed is set, it sees it and closes what it made.
+	t.startMu.Lock()
+	t.startMu.Unlock()
+	t.dirMu.Lock() // a register's write in progress ends; later ones see closed (whileOpen)
+	t.dirMu.Unlock()
 	t.startOnce.Do(func() { close(t.startDone) }) // never started (DeferStart): nothing waits for it
 	ctx, cancel := context.WithTimeout(context.Background(), t.opts.LifecycleTimeout+time.Second)
 	defer cancel()
@@ -346,9 +377,37 @@ func (t *Taut) Close() error {
 	return t.data.flush()
 }
 
+// whileOpen runs f, a write into dir, unless Close came first (dirMu); it
+// reports whether f ran.
+func (t *Taut) whileOpen(f func()) bool {
+	t.dirMu.RLock()
+	defer t.dirMu.RUnlock()
+	if t.closed.Load() {
+		return false
+	}
+	f()
+	return true
+}
+
 // Runtime returns the JS runtime, starting it if needed (the ui root uses
 // it for slackc's DOM events, rects and viewport).
 func (t *Taut) Runtime() (*runtime, error) { return t.ensureRuntime() }
+
+// PlaySound plays url as Slack's sound playback does (client-boot Ofe8's
+// play: its <audio> element for the url, cached, restarted from 0 at
+// volume 1), on the page, so a plugin that patches
+// HTMLMediaElement.prototype.play sees it: Slick's CustomSounds swaps a
+// notification sound's source for the user's own. The element plays
+// through Options.Media. False, and nothing plays, while the runtime isn't
+// up or there is no media host: the caller plays the sound itself.
+func (t *Taut) PlaySound(url string) bool {
+	r := t.liveRuntime()
+	if r == nil || t.opts.Media == nil || url == "" {
+		return false
+	}
+	r.post("playSound", url)
+	return true
+}
 
 // Started reports whether the JS runtime is up, without starting it.
 func (t *Taut) Started() bool {
@@ -423,6 +482,16 @@ func (t *Taut) ensureRuntimeLocked() (*runtime, error) {
 		r.close()
 		return t.rt, nil
 	}
+	if t.closed.Load() { // Close came while it started: nothing keeps it
+		t.mu.Unlock()
+		r.close()
+		select {
+		case <-r.rt.Done():
+		case <-time.After(10 * time.Second):
+		}
+		t.mu.Lock()
+		return nil, jsrt.ErrClosed
+	}
 	t.rt = r
 	t.rtErr = nil
 	t.mirror.start()
@@ -452,6 +521,7 @@ func (t *Taut) restartAfterCrash(dead *runtime) {
 	t.ui.setPatchedComponents(nil)
 	t.ui.setComposerHooks(composerHooks{})
 	t.ui.setStatePatched(statePatchInfo{})
+	t.ui.history.reset()
 	t.ui.setOverlays(nil)
 	t.setPluginExperiments(nil) // the dead runtime's patches are gone
 	t.mu.Lock()

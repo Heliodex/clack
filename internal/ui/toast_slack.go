@@ -31,6 +31,7 @@ import (
 
 // ToastIcon shows text in Slack's Toast with icon (popups.IconToaster).
 func (a *App) ToastIcon(text, icon string) {
+	a.toastGone() // the toast it replaces has closed
 	a.toast = toastState{text: text, icon: icon, until: time.Now().Add(6 * time.Second)}
 	a.Invalidate()
 }
@@ -72,8 +73,16 @@ func (a *App) layoutSlackToast(gtx layout.Context) {
 // (LeaveChannelsInProgressToast, NIXs) are ones; fadeDelay 5s for the
 // section toasts, Toast's default 6s for the leave's (d).
 func (a *App) ToastParts(parts []i18n.Part, icon string, iconCol color.NRGBA, d time.Duration) {
+	a.toastGone() // the toast it replaces has closed
 	a.toast = toastState{text: i18n.Plain(parts), parts: parts, icon: icon, iconCol: iconCol, rich: true, until: time.Now().Add(d)}
 	a.Invalidate()
+}
+
+// ToastPartsThen is ToastParts (no icon) that runs gone once its time is
+// up, as Slack's Toast calls onCloseComplete after it fades.
+func (a *App) ToastPartsThen(parts []i18n.Part, d time.Duration, gone func()) {
+	a.ToastParts(parts, "", color.NRGBA{}, d)
+	a.toast.gone = gone
 }
 
 // ToastLink is ToastParts whose <link> run (Slack's Link with an onClick,
@@ -83,6 +92,19 @@ func (a *App) ToastLink(parts []i18n.Part, href string, d time.Duration) {
 	a.ToastParts(parts, "", color.NRGBA{}, d)
 	a.toast.linkHref = href
 }
+
+// ToastRetry is ToastParts with Toast's default 6s whose <link> run calls
+// retry instead of opening a link (Slack's Link with an onClick): the
+// search channel list's ErrorToast (client-boot-render, build 83aff18a:
+// "Couldn’t join {channelName}." … <link>Try again</link>, the warning
+// svgIcon).
+func (a *App) ToastRetry(parts []i18n.Part, icon string, retry func()) {
+	a.ToastParts(parts, icon, color.NRGBA{}, 6*time.Second)
+	a.toast.linkDo = retry
+}
+
+// toastDoHref marks the link run ToastRetry's retry answers.
+const toastDoHref = "\x00retry"
 
 // slackRed is --dt_color-brand-core-slack-red (.sk_raspberry_red).
 var slackRed = color.NRGBA{R: 0xe0, G: 0x1e, B: 0x5a, A: 0xff}
@@ -162,6 +184,8 @@ func (a *App) wrapToastParts(gtx layout.Context, parts []i18n.Part, maxW int) ([
 		switch {
 		case p.Tag == "a":
 			href = toastHelpURL
+		case p.Tag == "link" && a.toast.linkDo != nil:
+			href = toastDoHref
 		case p.Tag == "link" && a.toast.linkHref != "":
 			href = a.toast.linkHref
 		}
@@ -203,6 +227,12 @@ func (a *App) toastLink(gtx layout.Context, r image.Rectangle, href string) {
 		ev, ok := a.toastClick.Update(gtx.Source)
 		if !ok {
 			break
+		}
+		if ev.Kind == gesture.KindClick && href == toastDoHref {
+			if do := a.toast.linkDo; do != nil {
+				do()
+			}
+			continue
 		}
 		if ev.Kind == gesture.KindClick && !a.FollowLink(href, false) {
 			openURL(href) // Slack's Link: a Slack link in the client, the rest in the browser

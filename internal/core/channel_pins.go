@@ -165,6 +165,7 @@ func (a *App) slowConnectionCount() *atomic.Int64 {
 // store update reruns their selectors), and so refetch when the count
 // moved; so do the app cards (app_card.go).
 func (a *App) socketConnected(fast bool) {
+	a.memberFreshConnected(fast) // the members' subscriptions start over (member_fresh.go)
 	if fast {
 		return
 	}
@@ -423,6 +424,7 @@ func (a *App) UnpinFromTab(ctx context.Context, it PinsTabItem) error {
 	}
 	err := a.C.Call(ctx, "pins.remove", url.Values{"channel": {ch}, "timestamp": {it.TS}, "reason": {"unpin-message"}}, nil)
 	if err == nil || isCode(err, "no_pin") {
+		a.ownMutation(ch, false) // history_changed.go
 		return nil
 	}
 	st.mu.Lock()

@@ -98,6 +98,9 @@ type cpRow struct {
 	tb      [cpTbCount]widget.Clickable
 	tbTip   [cpTbCount]popups.TipState
 	tbRects [cpTbCount]image.Rectangle
+	// time is the pinned message's MessageTimestamp (clickable, full):
+	// its permalink's link (popups.TimeLink)
+	time popups.TimeLink
 }
 
 // The pinned message's MessageActions buttons (no quick reactions).
@@ -122,6 +125,9 @@ type ChannelPins struct {
 	list widget.List
 	kb   *vkList
 	rows map[string]*cpRow
+	// clicked are this frame's row clicks, opened after the layout
+	// (openClicked)
+	clicked []core.PinsTabItem
 
 	items  []core.PinsTabItem
 	loaded bool
@@ -132,9 +138,23 @@ type ChannelPins struct {
 
 // NewChannelPins builds ch's Pins tab.
 func NewChannelPins(h Host, ch string) *ChannelPins {
+	// no view context: the Pins tab sits under no MessageContainerContext
+	// provider, so a pin's expandable keys carry none (expandable's view
+	// contexts)
 	v := &ChannelPins{base: newBase(h), fv: NewFiles(h), cf: NewChannelFiles(h, ch), ch: ch, rows: map[string]*cpRow{}}
 	v.list.Axis = layout.Vertical
 	v.kb = newVKList(&v.list)
+	// a pin draws pins.list's copy unless a timeline holds the message
+	// (core.PinsTab swaps in only those): a copy another view fetched by
+	// id doesn't end the tab's own reaction changes
+	v.ownCopy = func(ch, ts string) bool {
+		c := h.Core()
+		if c == nil {
+			return false
+		}
+		_, ok := c.S.Find(ch, ts)
+		return !ok
+	}
 	return v
 }
 
@@ -269,6 +289,19 @@ func (v *ChannelPins) pointer() image.Point {
 	return image.Point{}
 }
 
+// openClicked opens the rows clicked this frame (update), but for one
+// whose press was a reaction pill's.
+func (v *ChannelPins) openClicked() {
+	cs := v.clicked
+	v.clicked = nil
+	for _, it := range cs {
+		if r := v.rows[it.Key()]; r != nil && pressedOn(&r.row, v.pillPress) {
+			continue
+		}
+		v.open(it)
+	}
+}
+
 func (v *ChannelPins) update(gtx C) {
 	for _, it := range v.items {
 		r := v.rows[it.Key()]
@@ -282,8 +315,11 @@ func (v *ChannelPins) update(gtx C) {
 				v.toolbar(it, i, r.tbRects[i])
 			}
 		}
+		// a reaction pill's click stops there, a link's opens the pin too
+		// (content_menu.go pressedOn): decided once the frame laid the
+		// pills out, which mark a press of theirs this frame
 		if r.row.Clicked(gtx) && !took {
-			v.open(it)
+			v.clicked = append(v.clicked, it)
 		}
 		for {
 			ev, ok := gtx.Event(pointer.Filter{Target: &r.ctx, Kinds: pointer.Press})
@@ -291,6 +327,8 @@ func (v *ChannelPins) update(gtx C) {
 				break
 			}
 			if e, ok := ev.(pointer.Event); ok && ctxclick.Press(e) && !v.preview {
+				// the pin's own menu, on its time too (BasePinnedMessage's
+				// row takes the right-click before the <a>)
 				v.openMenu(it, v.pointer())
 			}
 		}
@@ -345,6 +383,7 @@ func (v *ChannelPins) Layout(gtx C) D {
 	v.cf.frame()
 	v.refresh()
 	v.update(gtx)
+	defer v.openClicked()
 	sz := gtx.Constraints.Max
 	if v.preview {
 		fill(gtx, image.Rectangle{Max: sz}, v.p.Surface)
@@ -554,6 +593,7 @@ func (v *ChannelPins) box(gtx C, sz image.Point, radius int, last bool) {
 // message is BasePinnedMessage in its row.
 func (v *ChannelPins) message(gtx C, it core.PinsTabItem, last bool) D {
 	r := v.rowOf(it.Key())
+	r.time.Begin() // a time this frame doesn't draw holds no hover
 	m := v.viewMsg(it.Msg)
 	hovered := r.hv.Update(gtx.Source)
 	ring := v.kb.ringOn(it.Key())
@@ -583,10 +623,23 @@ func (v *ChannelPins) message(gtx C, it core.PinsTabItem, last bool) D {
 						return row(gtx, layout.Baseline,
 							layout.Rigid(func(gtx C) D { return v.para(gtx, 15, 22, wBlack, v.p.Text, 1, name) }),
 							hgap(8), // "\xa0\xa0"
-							layout.Rigid(func(gtx C) D { return v.para(gtx, 12, 17.6, wReg, v.p.Meta, 1, stamp) }),
+							layout.Rigid(func(gtx C) D {
+								// BasePinnedMessage's MessageTimestamp (msg,
+								// clickable, full: the full date, no
+								// tooltip): the permalink's link,
+								// handleTimestampClick on a click
+								d := v.para(gtx, 12, 17.6, wReg, v.p.Meta, 1, stamp)
+								if c := r.time.Layout(gtx, v.th, d.Size, d.Size.Y-d.Baseline, v.p.Meta, nil); c.Clicked && !v.preview {
+									if ph, ok := v.h.(popups.Host); ok {
+										popups.OpenMessageTime(ph, m.Channel, m.TS, m.ThreadTS, c.Cmd)
+									}
+								}
+								return d
+							}),
 						)
 					}),
-					layout.Rigid(func(gtx C) D { return v.actPaneBody(gtx, m) }),
+					// the pin's unfurl is cursor: pointer (handBody)
+					layout.Rigid(func(gtx C) D { return v.handBody(gtx, func(gtx C) D { return v.actPaneBody(gtx, m) }) }),
 					layout.Rigid(func(gtx C) D {
 						if len(m.Reactions) == 0 {
 							return D{}

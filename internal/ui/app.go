@@ -29,6 +29,7 @@ import (
 	"gioui.org/x/explorer"
 
 	"github.com/some-du6e/clack/internal/applog"
+	"github.com/some-du6e/clack/internal/core"
 	"github.com/some-du6e/clack/internal/i18n"
 	"github.com/some-du6e/clack/internal/imgcache"
 	"github.com/some-du6e/clack/internal/slack"
@@ -98,6 +99,11 @@ type Options struct {
 	// update helper starts the new version; ErrUpdateManual: the system
 	// installer opened instead.
 	InstallUpdate func(u UpdateInfo) error
+	// InstallUpdateOnQuit installs the downloaded u as Clack quits, with
+	// no restart (App.InstallUpdateOnQuit, after Run): Slack desktop's
+	// downloaded update applies on quit, so a Clack that's quit and
+	// opened again runs it instead of downloading it once more.
+	InstallUpdateOnQuit func(u UpdateInfo) error
 	// LaunchOnLogin and SetLaunchOnLogin are Preferences > Advanced >
 	// "Launch app on login" (Slack's DesktopPref launchOnStartup; cmd/clack:
 	// desktop's autostart entry or Run key). nil: the row is greyed.
@@ -111,6 +117,13 @@ type Options struct {
 	// OnWindowEvent sees every window event before the UI (cmd/clack:
 	// window icons from the platform view events).
 	OnWindowEvent func(e event.Event)
+	// SetAppIcon is Clack's Dock or window icon from now on: png, a PNG,
+	// nil for Clack's own (cmd/clack: desktop.SetAppIcon). Slick's main
+	// halves set it (CustomAppIcon). nil: nothing changes it.
+	SetAppIcon func(png []byte)
+	// UserDefault reads the user's macOS defaults for Slick's main halves
+	// (systemPreferences.getUserDefault; cmd/clack: desktop.UserDefault).
+	UserDefault func(key, typ string) any
 	// shaperHold (tests): the startup shaper reaches the UI goroutine only
 	// once it's closed, so the fonts load late.
 	shaperHold <-chan struct{}
@@ -177,15 +190,16 @@ type App struct {
 	secondary       secondaryState
 	secTabs         secTabWidths // the other tabs' secondary widths (sidebar_width.go)
 	searchQuery     string
-	searchBox       searchBoxState  // the top bar's search box: press-open, clear (search_topbar.go)
-	searchPill      image.Rectangle // window coords, for anchoring the search popover
-	primaryOrigin   image.Point     // window position of the primary panel
-	pvOrigin        originTracker   // ClientPrimaryView's origin under a patch
-	vbOrigin        originTracker   // the primary view body's, inside a patched RenderedViewContents
-	sbMenu          sbMenus         // sidebar row menus (slick_shell.go)
-	hdrCtx          map[string]*int // channel header title right-click tags (channel.go)
-	secondaryOrigin image.Point     // window position of the secondary pane
-	chBodyW         int             // >0: layoutChannel's messages+composer width (nested secondary pane)
+	searchBox       searchBoxState     // the top bar's search box: press-open, clear (search_topbar.go)
+	searchPill      image.Rectangle    // window coords, for anchoring the search popover
+	navBtns         [3]image.Rectangle // the top nav's back, forward and history buttons (window coords, as last drawn)
+	primaryOrigin   image.Point        // window position of the primary panel
+	pvOrigin        originTracker      // ClientPrimaryView's origin under a patch
+	vbOrigin        originTracker      // the primary view body's, inside a patched RenderedViewContents
+	sbMenu          sbMenus            // sidebar row menus (slick_shell.go)
+	hdrCtx          map[string]*int    // channel header title right-click tags (channel.go)
+	secondaryOrigin image.Point        // window position of the secondary pane
+	chBodyW         int                // >0: layoutChannel's messages+composer width (nested secondary pane)
 	convos          map[string]*convo
 	convoOrder      []string
 	threadFocus     threadFocusState       // a thread's pending reply-box focus (thread_focus_input.go)
@@ -204,6 +218,7 @@ type App struct {
 	peek            railPeek             // the rail's More PeekTrigger (rail_peek.go)
 	ptrOK           bool
 	hover           profileHover // the profile hover card (hover_card.go)
+	wheelTag        int          // the window-wide wheel observer's (wheel_latch.go)
 	overlays        []Overlay
 	overlayLayers   map[Overlay]*shellLayer // the overlays' layers in the window's stack (overlay_layers.go)
 	slackc          slackcState
@@ -232,6 +247,13 @@ type App struct {
 
 	// hud, for the image cache's goroutines (imagesReady, huddle_wire.go)
 	hudLive atomic.Pointer[huddleui.Controller]
+	// tickler is the session's core for the presence tickles of any
+	// goroutine (presence_activity.go): backend.start sets it, stop clears it
+	tickler atomic.Pointer[core.App]
+	// soundQuiet is message_sound_debounce's timers, by thread or
+	// conversation (notify.go soundDebounced)
+	soundMu    sync.Mutex
+	soundQuiet map[string]*time.Timer
 	// hudPings are animReady's calls into the huddle windows (tests: a
 	// video's frames never make them draw, videoFrameReady)
 	hudPings atomic.Int64
@@ -298,6 +320,7 @@ type App struct {
 	font             fontState             // Appearance > Font (prefs_font.go)
 	explorer         *explorer.Explorer    // native file chooser (set in onWindow)
 	dl               downloadPrefs         // Download location, for the savers' goroutines (downloads.go)
+	dlToast          downloadToastState    // the download toast (downloads.go)
 	tautGen          int                   // bumps when a (new) plugin runtime attaches
 	tautTabs         []taut.PreferencesTab // plugins' Preferences tabs
 	switchAt         time.Time             // navigation time, for the channel-switch latency log
@@ -367,6 +390,11 @@ type App struct {
 	overlayPane []string      // the container each overlay was opened from (ShowOverlay)
 	clickMods   key.Modifiers // the modifiers of this frame's click (splitClick)
 
+	// secFocused: the side pane is the focused view container;
+	// splitFocus, actPaneFocus: the split view's thread is, the thread the
+	// Activity tab's own pane draws is (focus_container.go)
+	secFocused, splitFocus, actPaneFocus bool
+
 	insp    *inspect.Tool // the inspect tool, nil unless gated on (inspect_wire.go)
 	inspKey key.Filter    // its shortcut
 	konami  konami        // the code that turns it on and off
@@ -383,6 +411,30 @@ type App struct {
 	// the frame's layout
 	inspReset   bool
 	inspPresses []key.Event
+
+	// typeSteal's handler for typed text nothing has the focus for
+	// (type_steal.go; Gio patch 64), and the frame's text for it
+	stealTag  int
+	stealText messages.StealText
+	// this frame's time and the last one's (canSteal: an input drawn)
+	frameNow, prevNow time.Time
+	// kbMode: the viewer moves around with the keyboard; kbRelated the
+	// last key or press, kbFocus the focus it saw last (keyboard_mode.go)
+	kbMode    bool
+	kbRelated kbRelated
+	kbFocus   event.Tag
+	// noMoveFocus: an open that keeps the focus where it is
+	// (PreventMoveFocus: Activity's option+up/down)
+	noMoveFocus bool
+
+	// chTabPicked: a tab of the channel was picked (its tab bar, a tab
+	// link), so Slack's view for it is the tab's, Messages' too
+	// (slackTabView); tabViewKey is the view last told to Slick, the
+	// instance tabViewTo (a new one after the backend restarts is told
+	// again)
+	chTabPicked map[string]bool
+	tabViewKey  string
+	tabViewTo   *slick.Slick
 }
 
 // New creates the app. Call Run on the UI goroutine (main).
@@ -543,12 +595,16 @@ func (a *App) Run() error {
 	a.wcoEnable()            // Windows: the top nav draws the caption buttons
 	a.macNav = macTitlebarOn // macOS: the top nav is the drag area under the traffic lights
 	a.winLive.Store(a.win)
+	a.watchClipBusy() // Windows: a copy or paste another app's hold of the clipboard stopped (clipbusy.go)
 	if startMacWindow != nil {
 		startMacWindow(a) // macOS: the Dock icon and the app's activation show a hidden window (window_darwin.go)
 	}
 	a.rv.inRun = true // the real window: covered until revealed (reveal.go)
 	applog.Mark("window", "")
 	go a.updateLoop(a.updateSchedule(), realUpdateClock())
+	libStop := make(chan struct{})
+	defer close(libStop)
+	go a.libraryLoop(libStop) // the plugin Library's index, hourly (library_prefs.go)
 	a.watchOSTheme()
 	if a.motionOverride == 0 {
 		watchOSMotion() // wheel scrolling animates unless the OS asks for less motion (syncWheelAnimation)
@@ -887,10 +943,14 @@ func (a *App) frame(gtx layout.Context) {
 	a.winSize = sz
 	windowActive.Store(a.focused) // the indicators turn only in an active window (indicatorFrame)
 	a.frameSeq.Add(1)
+	a.prevNow, a.frameNow = a.frameNow, gtx.Now
 	a.syncWheelAnimation()
 	a.syncThemeTokens()
 	a.focusFadeFrame(gtx) // focus mode's view transition (focus_fade.go)
 	a.syncMenuBar()
+	if c := a.Core(); c != nil {
+		c.SetBBMMode(a.bbmOn()) // megaphone loads ask for the critical ones only (critical_only)
+	}
 	a.dropZonesReset() // the panes that take OS file drops register as they lay out
 
 	if a.login != nil {
@@ -907,6 +967,7 @@ func (a *App) frame(gtx layout.Context) {
 	// the inspect tool, before anything reads input: while a session runs
 	// the window lays out hover-only and the tool reads the clicks and
 	// keys (inspect_wire.go)
+	a.keyboardModeFrame(gtx) // where the last frame left the focus, before this frame's keys (keyboard_mode.go)
 	winGtx := gtx
 	gtx = a.inspectBegin(gtx)
 
@@ -919,6 +980,7 @@ func (a *App) frame(gtx layout.Context) {
 	a.hoverBegin(gtx) // before any widget reads keys (Escape)
 	a.slackcFrame(gtx)
 	a.keys.process(gtx, a)
+	a.typeSteal(gtx) // after the shortcuts: a key they take is no typing
 	a.updateTitle()
 
 	// Slack's ancestor chain for plugin CSS (.p-client_container > .p-ia…);
@@ -956,11 +1018,13 @@ func (a *App) frame(gtx layout.Context) {
 	a.slackcOverlays(gtx)
 	a.layoutToast(gtx)
 	a.layoutWorkflowRunToast(gtx)
-	a.layoutIntroOverlay(gtx) // Replay introduction, over everything
+	a.layoutDownloadToast(gtx) // Slack's download toast (downloads.go)
+	a.layoutIntroOverlay(gtx)  // Replay introduction, over everything
 	// middle-click autoscroll's window-wide area: over everything but the
 	// tracker
 	a.autoscroll.End(gtx.Ops, gtx.Source, sz)
 	a.rootPointer(gtx)
+	a.wheelObserver(gtx)      // every wheel event, for the carousels' latch (wheel_latch.go)
 	a.resizeOverlay(gtx)      // over everything while a column resizer drags (resizer.go)
 	slackc.RouteEscape(gtx)   // an Escape no widget took goes to the overlay layers (slackc layers.go)
 	a.keys.processGlobal(gtx) // last: only the keys no widget took
@@ -1027,14 +1091,12 @@ func (a *App) layoutShell(gtx layout.Context) image.Rectangle {
 		a.grad.draw(gtx, sz, image.Point{}, clip.Rect(r).Op(), a.th.C.ChromeA, a.th.C.ChromeB)
 	}
 
-	// The top nav stays where the Home layout puts it, even on pages that
-	// hide the sidebar (Files, DMs, Activity, To-dos), like Slack.
-	navX := primary.Min.X
-	if !a.sidebar.hidden {
-		navX = ws.Min.X + gtx.Dp(unit.Dp(a.sidebar.width))
-	}
+	// The top nav is laid out from the window alone (topNavLeftEnd): the
+	// sidebar's hidden state, a dragged width and pages that hide the
+	// sidebar (Files, DMs, Activity, To-dos) leave it where it is, as in
+	// Slack.
 	a.th.Chrome = true // light-on-aubergine text fade (theme.lightTextColor)
-	a.layoutTopNav(gtx, navX, sz.X)
+	a.layoutTopNav(gtx, sz.X)
 	a.layoutRail(gtx, navH, sz.Y-navH-dockH)
 	a.th.Chrome = false
 	if demoH > 0 {
@@ -1284,13 +1346,29 @@ type toastState struct {
 	rich    bool
 	// linkHref is where the parts' <link> run goes (ToastLink)
 	linkHref string
+	// linkDo, when set, is what the <link> run does instead (ToastRetry)
+	linkDo func()
 	// rect is the toast as last drawn (window coords): its box in the
 	// inspect tool's record
 	rect image.Rectangle
+	// gone runs once when the toast's time is up (Slack's Toast
+	// onCloseComplete: the emoji pack InstallToast badges the composer)
+	gone func()
+}
+
+// toastGone runs the current toast's gone, once (its time is up, or a
+// toast replaces it: Slack's Toast closes either way and calls
+// onCloseComplete).
+func (a *App) toastGone() {
+	if g := a.toast.gone; g != nil {
+		a.toast.gone = nil
+		g()
+	}
 }
 
 // Toast shows a short message at the bottom of the window.
 func (a *App) Toast(text string) {
+	a.toastGone() // the toast it replaces has closed
 	a.toast = toastState{text: text, until: time.Now().Add(3500 * time.Millisecond)}
 	a.Invalidate()
 }
@@ -1298,6 +1376,7 @@ func (a *App) Toast(text string) {
 // ToastUndo is Slack's toast with an "Undo" button (sections deleted,
 // conversations muted or marked read); undo runs once, on click.
 func (a *App) ToastUndo(text string, undo func()) {
+	a.toastGone() // the toast it replaces has closed
 	a.toast = toastState{text: text, until: time.Now().Add(6 * time.Second), undo: undo, btn: new(widget.Clickable)}
 	a.Invalidate()
 }
@@ -1305,6 +1384,7 @@ func (a *App) ToastUndo(text string, undo func()) {
 // ToastAction is a toast with an action button labelled label (Slack's
 // "{title} restored." with View); do runs once, on click.
 func (a *App) ToastAction(text, label string, do func()) {
+	a.toastGone() // the toast it replaces has closed
 	a.toast = toastState{text: text, until: time.Now().Add(6 * time.Second), undo: do, btn: new(widget.Clickable), label: label}
 	a.Invalidate()
 }
@@ -1312,6 +1392,7 @@ func (a *App) ToastAction(text, label string, do func()) {
 // undoToast clicks the toast's Undo (tests).
 func (a *App) undoToast() {
 	if u := a.toast.undo; u != nil {
+		a.toastGone() // the toast it replaces has closed
 		a.toast = toastState{}
 		u()
 	}
@@ -1324,6 +1405,7 @@ func (a *App) layoutToast(gtx layout.Context) {
 	now := time.Now()
 	if now.After(a.toast.until) {
 		a.toast.text = ""
+		a.toastGone()
 		return
 	}
 	gtx.Execute(op.InvalidateCmd{At: a.toast.until})

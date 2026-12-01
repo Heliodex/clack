@@ -20,9 +20,11 @@ import (
 	"github.com/some-du6e/clack/internal/taut"
 	"github.com/some-du6e/clack/internal/ui/blockkit"
 	"github.com/some-du6e/clack/internal/ui/composer"
+	"github.com/some-du6e/clack/internal/ui/inputidle"
 	"github.com/some-du6e/clack/internal/ui/messages"
 	"github.com/some-du6e/clack/internal/ui/openurl"
 	"github.com/some-du6e/clack/internal/ui/popups"
+	"github.com/some-du6e/clack/internal/ui/richview"
 	"github.com/some-du6e/clack/internal/ui/slackc"
 	"github.com/some-du6e/clack/internal/ui/uiguard"
 	"github.com/some-du6e/clack/internal/ui/uipref"
@@ -169,6 +171,9 @@ func newBackend(c *core.App, cacheDir string) *backend {
 
 // Attach connects the app to core. Call before Run, or after login.
 func (a *App) Attach(c *core.App, cacheDir string) {
+	if on := a.prefs.CanvasQuipEdit; on != nil { // ui.json's canvas_quip_edit; unset is core's default, on (canvas_edit.go)
+		c.SetQuipEdit(*on)
+	}
 	a.data = newBackend(c, cacheDir)
 	a.data.onSignOut = a.opts.SignOut
 	if a.win != nil && a.login == nil {
@@ -191,7 +196,15 @@ func (b *backend) start(a *App) {
 	b.started = true
 	b.app = a
 	b.ctx, b.cancel = context.WithCancel(context.Background())
+	if !a.inert { // the viewer's activity to the socket (presence_activity.go)
+		a.tickler.Store(b.core)
+		inputidle.OnPress(a.presencePressed)
+		go presencePoll(b.ctx, b.core)
+	}
 	installMemberRead(b.core) // mentions ask for their members as they draw (lazy_users.go)
+	// every message view reads and writes the account's expandables
+	// (Slack's expandables store: collapsed previews, core expandables.go)
+	richview.SetExpander(b.core)
 	// the sidebar rules keep a closed DM with a huddle on: they read the
 	// huddle UI's rooms (huddle_wire.go sbHuddleSync rebuilds on a change)
 	b.core.SetHuddleChannels(a.huddles().HuddleChannels)
@@ -291,7 +304,7 @@ func (b *backend) start(a *App) {
 		t0 := time.Now()
 		if err := b.core.Boot(b.ctx); err != nil {
 			log.Printf("ui: boot: %v", err)
-			a.Post(func() { a.Toast("Couldn't connect to Slack: " + err.Error()) })
+			a.Post(func() { a.Toast("We had some trouble connecting.") }) // Slack's connection trouble text; the error is logged above
 		}
 		snap := b.core.Snapshot()
 		log.Printf("ui: core ready %v after boot start (%d convs)", time.Since(t0).Round(time.Millisecond), len(snap.Convs))
@@ -440,6 +453,9 @@ func (b *backend) loadDrafts(a *App) {
 // writes the metadata cache. The channel closes when all of it is done.
 func (b *backend) stop() <-chan struct{} {
 	s, t := b.slick, b.taut
+	if b.app != nil {
+		b.app.tickler.CompareAndSwap(b.core, nil) // this session's: no tickles once it ends
+	}
 	b.detachTaut()
 	b.stopBlockkit()
 	uninstallMemberRead(b.core)
@@ -770,6 +786,7 @@ func (b *backend) handle(a *App, ev core.Event) {
 	m := &b.m
 	changed := false
 	switch ev.Type {
+	case "expandables": // a preview collapsed or expanded (a caret, /collapse, /expand): the views lay out again (their gen check)
 	case "experiments": // a group changed (experiments.getByUser, a plugin's override): the sidebar rules and names read them
 		b.resnapshot(a)
 		b.loadDrafts(a) // which drafts a row counts follows the draft experiments
@@ -805,8 +822,14 @@ func (b *backend) handle(a *App, ev core.Event) {
 		}
 	case "desktop_notification": // a followed thread's reply (notify_threads.go)
 		b.desktopNotification(a, ev)
+	case "saved":
+		if ev.Name == "due" { // a Later reminder coming due (notify_saved.go)
+			b.savedDue(a, ev)
+		}
 	case "dnd_override": // a sender's notify anyway (notify_dm.go)
 		b.noteDNDOverride(a, ev)
+	case "activity_breakthrough": // an activity entry breaking focus mode (focus_mode.go)
+		a.focusBreakthrough(ev.Channel)
 	case "marked", "counts":
 		if ev.Count != nil && ev.Channel != "" {
 			changed = b.setCount(ev.Channel, *ev.Count)
@@ -925,6 +948,8 @@ func (b *backend) handle(a *App, ev core.Event) {
 		a.Invalidate()
 	case "list_prefs": // a conversation's list prefs: the composer's + reads can_upload_files (core/upload_gates.go)
 		a.Invalidate()
+	case "emoji_packs": // the emoji pack store (core/emoji_packs.go): the Add emoji dialog, the picker's pack groups, the composer's badge
+		a.Invalidate()
 	}
 	switch ev.Type {
 	case "threads_state", "counts", "marked", "activity_badges":
@@ -1008,13 +1033,17 @@ func (b *backend) notePeople() {
 }
 
 // maybeNotify is maybeShowNotification for a message (or a settled
-// stream's update): ephemerals (Slackbot's "you can't @channel here")
-// never notify, and under defer_notification_3p_streaming neither does a
-// message still streaming ("Skip notification for in-progress streaming
-// message"). A conversation whose desktop push is off never does, a DM's
-// message follows shouldShowNotificationForDirectMessage and any other's
-// shouldShowNotificationForChannelMessage (notify_dm.go). The
-// conversation comes from core, not the sidebar's rows, and what the
+// stream's update): a notice this client made ("Only visible to you",
+// core LocalEphemeral: Slack's addEphemeralMessage) never notifies, and
+// under defer_notification_3p_streaming neither does a message still
+// streaming ("Skip notification for in-progress streaming message"). A
+// conversation whose desktop push is off never does, nor one the viewer
+// isn't in (2) unless the message mentions them in a canvas (a
+// document_mention in its file channel), nor an ephemeral in a file
+// channel (28). A DM's message follows
+// shouldShowNotificationForDirectMessage and any other's, a join, a topic
+// or a pin too, shouldShowNotificationForChannelMessage (notify_dm.go).
+// The conversation comes from core, not the sidebar's rows, and what the
 // notification names is looked up first when the store can't name it
 // yet (notify_conv.go).
 func (b *backend) maybeNotify(a *App, ev core.Event) { b.maybeNotifyAfter(a, ev, false) }
@@ -1022,14 +1051,14 @@ func (b *backend) maybeNotify(a *App, ev core.Event) { b.maybeNotifyAfter(a, ev,
 // maybeNotifyAfter is maybeNotify; resolved: the lookups it needed ran
 // (noteResolve), so it shows what it has.
 func (b *backend) maybeNotifyAfter(a *App, ev core.Event, resolved bool) {
-	if ev.Msg == nil || ev.Msg.System {
+	if ev.Msg == nil {
 		return // no message of Slack's to decide on
 	}
 	// every decision below writes its line (notify_decisions.go); a
 	// notification that waits for lookups writes it once they answer
 	skip := func(why noteSkip) { noteDecided(ev.Channel, ev.TS, why) }
-	if b.core.Interactive().Ephemeral(ev.Channel, ev.TS) {
-		skip(noteSkipEphemeral)
+	if b.core.Interactive().LocalNotice(ev.Channel, ev.TS) {
+		skip(noteSkipEphemeral) // Slack's local ephemerals never reach maybeShowNotification
 		return
 	}
 	key := noteShownKey(ev.Channel, ev.TS)
@@ -1054,8 +1083,12 @@ func (b *backend) maybeNotifyAfter(a *App, ev core.Event, resolved bool) {
 		return
 	}
 	c, named := b.noteConv(ev.Channel)
-	if c != nil && c.Preview {
-		skip(noteSkipNotMember) // a channel the viewer isn't in (isMemberOfChannel: reason 2)
+	if c != nil && c.Preview && !(c.File && ev.Msg.Subtype == "document_mention") {
+		skip(noteSkipNotMember) // a channel the viewer isn't in (isMemberOfChannel: reason 2), but a canvas's mention of them
+		return
+	}
+	if c != nil && c.File && (ev.Msg.Ephemeral || b.core.Interactive().Ephemeral(ev.Channel, ev.TS)) {
+		skip(noteSkipFileEph) // an ephemeral in a file channel (28)
 		return
 	}
 	ignoreDND := b.noteDNDIgnored(ev.Channel, ev.TS)
@@ -1898,10 +1931,19 @@ func (b *backend) setMuted(ch string, muted bool) {
 	}()
 }
 
+// leave leaves channel ch; a failure is maybeLeaveChannel's
+// leaveAndHandleErrors (popups.LeaveFailed: LeaveChannelError for a coded
+// answer, nothing for any other failure).
 func (b *backend) leave(ch string) {
+	name := ""
+	if c := b.m.conv(ch); c != nil {
+		name = c.Name
+	}
 	go func() {
 		if err := b.core.Leave(b.ctx, ch); err != nil && b.app != nil {
-			b.app.Post(func() { b.app.Toast("Couldn't leave: " + err.Error()) })
+			b.app.Post(func() {
+				popups.LeaveFailed(b.app, ch, name, err, func(ctx context.Context) error { return b.core.Leave(ctx, ch) })
+			})
 		}
 	}()
 }

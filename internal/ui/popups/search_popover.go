@@ -21,6 +21,7 @@ import (
 	"context"
 	"image"
 	"image/color"
+	"log"
 	"net/url"
 	"sort"
 	"strconv"
@@ -1276,16 +1277,27 @@ func (p *SearchPopover) open(route, conv string) {
 	p.h.Navigate(route)
 }
 
-func (p *SearchPopover) submit(q string) {
+func (p *SearchPopover) submit(q string) { submitSearch(p.h, q, p.Dismiss) }
+
+// SubmitSearch runs a search for q as the popover's Enter does, without
+// the popover: Slack's open search UI with commitSearch, which /search
+// with text does (openFromSlashCommand).
+func SubmitSearch(h Host, q string) { submitSearch(h, q, nil) }
+
+// submitSearch records q (the recent search, search.save) and shows its
+// results; before runs ahead of the navigation (the popover closes).
+func submitSearch(h Host, q string, before func()) {
 	q = strings.TrimSpace(q)
 	srRecordQuery(q)
-	if c := p.h.Core(); c != nil && q != "" {
+	if c := h.Core(); c != nil && q != "" {
 		c.RecordRecentSearch(q, core.RecentSearchSlack) // maybeRecordRecentSearchEvent
-		run(p.h, func(ctx context.Context) (struct{}, error) { return struct{}{}, c.SaveSearch(ctx, q) },
+		run(h, func(ctx context.Context) (struct{}, error) { return struct{}{}, c.SaveSearch(ctx, q) },
 			func(struct{}, error) {})
 	}
-	p.Dismiss()
-	p.h.Navigate("search?q=" + url.QueryEscape(q))
+	if before != nil {
+		before()
+	}
+	h.Navigate("search?q=" + url.QueryEscape(q))
 }
 
 // openFeedback is the footer's "Give feedback" (Footer's feedbackLinkProps:
@@ -1381,7 +1393,7 @@ func (p *SearchPopover) activate(i int) {
 				return
 			}
 			if err != nil {
-				h.Toast("Couldn't open that conversation: " + errText(err))
+				log.Printf("popups: conversations.open: %v", err) // openConversation logs "failed to open conversation" and rethrows: nothing on screen
 				return
 			}
 			RecordRecentConversation(cv.ID)
@@ -2901,6 +2913,16 @@ func (w *srRunWriter) block(b *richtext.Block) {
 			w.line(cells)
 		}
 	case richtext.Divider, richtext.Actions:
+	case richtext.DataVizBlock: // a chart's title
+		if v := b.DataViz; v != nil && !v.Err {
+			w.line(srAddText(nil, v.Title))
+		}
+	case richtext.DataTableBlock: // a data_table's rows, tab-separated
+		if t := b.DataTable; t != nil && !t.Err {
+			for _, row := range t.TextRows() {
+				w.line(srAddText(nil, strings.TrimRight(strings.Join(row, "\t"), "\t")))
+			}
+		}
 	case richtext.ImageBlock:
 		if img := b.Image; img != nil {
 			w.line(srAddText(nil, firstNonEmptyStr(img.Title, img.Alt)))

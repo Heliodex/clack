@@ -4,6 +4,7 @@ import (
 	"context"
 	"image"
 	"image/color"
+	"log"
 	"net/url"
 	"strings"
 	"sync"
@@ -977,6 +978,14 @@ func pfPresenceNative(gtx layout.Context, th *theme.Theme, u core.User, dot floa
 	})
 }
 
+// MemberPresence draws u's presence glyph, about dot dp, as Slack's
+// ConnectedPresence draws it through Presence and BasePresence (both
+// patchable), with no text: the DM foreword's member entity
+// (messages/foreword.go) puts it after the member's name.
+func MemberPresence(gtx layout.Context, h Host, u core.User, dot float32) layout.Dimensions {
+	return pfPresence(gtx, h, h.Theme(), u, dot, false, 0)
+}
+
 // pfShowsPresence is MemberProfileBaseEntity's presence rule: everyone
 // but a deactivated member. Clack's member card also reaches bots (the
 // click card); they have none, but Slackbot does: core marks it a bot,
@@ -1233,7 +1242,7 @@ func pfMessage(h Host, id string) {
 		return c.OpenDM(ctx, id)
 	}, func(cv core.Conv, err error) {
 		if err != nil {
-			h.Toast("Couldn't open the conversation: " + errText(err))
+			log.Printf("popups: conversations.open: %v", err) // openConversation logs "failed to open conversation" and rethrows: nothing on screen
 			return
 		}
 		if cv.ID != "" {
@@ -1301,9 +1310,7 @@ func pfMoreItemsFor(h Host, u core.User, withFull bool, closeCard func(), previe
 		items = append(items,
 			MenuItem{Label: "View preferences", Do: actPreferences(h)}.In(nsProfile),
 			MenuItem{Label: "Account settings", External: true, Do: func() {
-				if err := openurl.Open("https://" + teamDomain(h) + ".slack.com/account/settings"); err != nil {
-					h.Toast("Couldn't open the browser: " + errText(err))
-				}
+				openurl.OpenExternal("https://" + teamDomain(h) + ".slack.com/account/settings")
 			}}.In(nsProfile),
 			Sep(),
 			files("View your files"),

@@ -8,7 +8,10 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op"
 
+	"github.com/some-du6e/clack/internal/i18n"
 	"github.com/some-du6e/clack/internal/ui/icons"
+	"github.com/some-du6e/clack/internal/ui/popups"
+	"github.com/some-du6e/clack/internal/ui/shortcut"
 	"github.com/some-du6e/clack/internal/ui/slackc"
 	"github.com/some-du6e/clack/internal/ui/slackc/css"
 	"github.com/some-du6e/clack/internal/ui/theme"
@@ -37,6 +40,17 @@ var (
 	clsMessagePane = slackc.Class("p-message_pane p-message_pane--classic-nav")
 	clsAvatarStack = slackc.Class("c-button-unstyled p-avatar_stack--details", "data-qa", "avatar_stack").Tag("button")
 	clsAvatarCount = slackc.Class("p-avatar_stack--details__count").Tag("span")
+	// the header's avatar stack sits in an AutoClog impression hook (the
+	// header's "avatar_stack" item: AutoClog clogImpression, eventId
+	// 300167, round the connected BaseAvatarStack), display:contents in
+	// Slack's sheet: a BaseAvatarStack patch's tree is its children, which
+	// OnlineCount's .p-autoclog__hook:has(> .slick-online-count) makes a
+	// flex row of the stack and its count
+	clsAutoclogHook = slackc.Class("p-autoclog__hook").FlexItems()
+	// the header's big buttons' row (ViewHeaderBigButton's
+	// div.p-view_header__actions.p-view_header__actions--gap-6px): a
+	// ViewHeaderSearch patch's tree is its flex items, 6px apart
+	clsHdrActions = slackc.Class("p-view_header__actions p-view_header__actions--gap-6px").FlexItems()
 
 	clsSidebar = slackc.Class("p-channel_sidebar p-channel_sidebar--classic-nav").Mods(invertedScope)
 	clsSbList  = slackc.Class("p-channel_sidebar__list p-channel_sidebar__static_list", "role", "tree")
@@ -162,6 +176,100 @@ func place(gtx layout.Context, call op.CallOp, p image.Point) {
 	call.Add(gtx.Ops)
 }
 
+// ---- ViewHeaderSearch (HideResolved) ----
+
+// nsHdrSearch is ViewHeaderSearch's strings' namespace (its "search").
+var nsHdrSearch = i18n.NS("search")
+
+// hdrSearch is the channel header's search button: Slack's ViewHeaderSearch
+// (module 1au8), the "search" big button ViewHeaderBigButton renders last
+// but for code (3C61's list: every channel, DM and group DM), an IconButton
+// (medium: 28px, the 20px "search" icon, no border:
+// .p-view_header_search_action_button--no-border, data-qa
+// search_in_channel_button) under Tooltip "Search in channel (⌘F)", or
+// "Search in DM (⌘F)" in a DM or group DM (JM: isIm || isMpim), below it.
+// Its click is Search in channel (⌘F; Clack has no Find in channel
+// popover, whose flag swaps the strings and icon). A plugin patching it
+// draws beside it in .p-view_header__actions (HideResolved's toggle).
+type hdrSearch struct {
+	a    *App
+	ch   string
+	conv *convInfo
+	btn  int // px
+}
+
+// props: ViewHeaderSearch's, {channel} as Slack's live fibers carry it
+// (docs/PLUGINS-props-live.md), the channel as Slack's channels store has
+// it. canOpenFindInChannelPopover, the Find in channel popover's flag, is
+// unset there, as in Clack, which has no such popover.
+func (h hdrSearch) props() slackc.Props {
+	kind, name := "", ""
+	if h.conv != nil {
+		kind, name = h.conv.Kind, h.conv.Name
+	}
+	return slackc.Props{
+		"$key": "hdr-search:" + h.ch,
+		"channel": slackc.Props{
+			"id": h.ch, "name": name,
+			"is_channel": kind == "channel" || kind == "private", "is_group": kind == "private",
+			"is_private": kind == "private" || kind == "im" || kind == "mpim",
+			"is_im":      kind == "im", "is_mpim": kind == "mpim",
+		},
+	}
+}
+
+// tip is ViewHeaderSearch's tooltip.
+func (h hdrSearch) tip() string {
+	key := shortcut.Format("Mod+F")
+	if h.conv != nil && (h.conv.Kind == "im" || h.conv.Kind == "mpim") {
+		return nsHdrSearch.T("Search in DM ({shortcut})", "shortcut", key)
+	}
+	return nsHdrSearch.T("Search in channel ({shortcut})", "shortcut", key)
+}
+
+// clsHdrSearch is the search button's element as Slack's IconButton
+// renders it (medium, no border), with its data-qa and aria-label, for
+// plugins' selectors; clsHdrSearchDM is a DM's or group DM's.
+var (
+	clsHdrSearch   = slackc.Class("c-button-unstyled c-icon_button c-icon_button--size_medium p-view_header_search_action_button--no-border c-icon_button--default", "data-qa", "search_in_channel_button", "aria-label", "Search in channel").Tag("button")
+	clsHdrSearchDM = slackc.Class("c-button-unstyled c-icon_button c-icon_button--size_medium p-view_header_search_action_button--no-border c-icon_button--default", "data-qa", "search_in_channel_button", "aria-label", "Search in DM").Tag("button")
+)
+
+// layout draws the button at the origin with its tooltip.
+func (h hdrSearch) layout(gtx layout.Context, _ slackc.Props) layout.Dimensions {
+	a := h.a
+	c := &a.th.C
+	cl := a.clicks.get("hdr.search")
+	def := clsHdrSearch
+	if h.conv != nil && (h.conv.Kind == "im" || h.conv.Kind == "mpim") {
+		def = clsHdrSearchDM
+	}
+	var st css.State
+	if cl.Hovered() {
+		st |= css.StateHover
+	}
+	el := def.Enter(gtx, st, 0)
+	defer el.Leave()
+	if el.Hidden() {
+		return layout.Dimensions{}
+	}
+	d := iconButton(gtx, cl, "search", 28, 20, c.FgMuted, c.BgHover, 8)
+	popups.Tooltip(gtx, a.th, &a.hdrX().searchTip, cl.Hovered(), d.Size, popups.Below, h.tip(), "")
+	if hdrSearchTap != nil {
+		hdrSearchDrawn = d.Size
+	}
+	return d
+}
+
+// hdrSearchTap, when set (tests), sees where the channel header placed its
+// search button's component (a patch's tree and all: HideResolved's
+// toggle before it) for ch, and the size the button itself drew
+// (hdrSearchDrawn).
+var (
+	hdrSearchTap   func(ch string, placed image.Rectangle, button image.Point)
+	hdrSearchDrawn image.Point
+)
+
 // ---- BaseAvatarStack (#47, HumanCount) ----
 
 // hdrStack is the channel header facepile + member count.
@@ -274,7 +382,7 @@ func (h hdrStack) layout(gtx layout.Context, p slackc.Props) layout.Dimensions {
 	if len(faces) > 0 {
 		pw += gtx.Dp(4)
 	}
-	return st.Wrap(gtx, func(gtx layout.Context) layout.Dimensions {
+	d := st.Wrap(gtx, func(gtx layout.Context) layout.Dimensions {
 		return clickArea(gtx, a.clicks.get("hdr.members"), func(gtx layout.Context, s image.Point, hov bool) {
 			// Slack 2026 (--polish): no outline, only the hover fill.
 			if hov {
@@ -302,7 +410,19 @@ func (h hdrStack) layout(gtx layout.Context, p slackc.Props) layout.Dimensions {
 			return layout.Dimensions{Size: image.Pt(pw, btn)}
 		})
 	})
+	if hdrStackTap != nil {
+		hdrStackDrawn = d.Size
+	}
+	return d
 }
+
+// hdrStackTap, when set (tests), sees where the channel header placed its
+// avatar stack's component (a patch's tree and all: OnlineCount's count)
+// for ch, and the size the stack itself drew (hdrStackDrawn).
+var (
+	hdrStackTap   func(ch string, placed image.Rectangle, stack image.Point)
+	hdrStackDrawn image.Point
+)
 
 // ---- HelpButton (#48, StreamerMode, whatsNew) ----
 
@@ -485,6 +605,8 @@ func (e sbEntity) layout(gtx layout.Context, p slackc.Props) layout.Dimensions {
 		a.codeRowTooltip(gtx, conv, label, image.Rect(tx, 0, tx+nw, rowH), trunc)
 	} else if conv.Shared { // SharedChannelTooltipContent (sidebar_connect.go)
 		a.sharedRowTooltip(gtx, conv, label, image.Rect(tx, 0, tx+nw, rowH), trunc)
+	} else { // BaseChannelName's tooltip over a truncated name
+		a.nameRowTooltip(gtx, conv.ID, label, image.Rect(tx, 0, tx+nw, rowH), trunc)
 	}
 	if (kind == "im" || kind == "app") && conv.PeerTeam != "" && !trunc && !ns.Hidden() {
 		// an external DM partner's org (sidebar_connect.go), on the name's

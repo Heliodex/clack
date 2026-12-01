@@ -39,6 +39,7 @@ import (
 	"gioui.org/widget"
 
 	"github.com/some-du6e/clack/internal/core"
+	"github.com/some-du6e/clack/internal/expandable"
 	"github.com/some-du6e/clack/internal/i18n"
 	"github.com/some-du6e/clack/internal/richtext"
 	"github.com/some-du6e/clack/internal/ui/chanent"
@@ -46,6 +47,7 @@ import (
 	"github.com/some-du6e/clack/internal/ui/ctxclick"
 	"github.com/some-du6e/clack/internal/ui/openurl"
 	"github.com/some-du6e/clack/internal/ui/popups"
+	"github.com/some-du6e/clack/internal/ui/richview"
 	"github.com/some-du6e/clack/internal/ui/slackc"
 	"github.com/some-du6e/clack/internal/ui/theme"
 )
@@ -193,6 +195,8 @@ type thrMsg struct {
 	top         unit.Dp
 	name, stamp string
 	missTip     missTip // the sender's BaseMissingMember tooltip
+	// time is MessageTimestamp's link to the message (popups.TimeLink)
+	time popups.TimeLink
 }
 
 // Threads is the Threads view.
@@ -316,6 +320,7 @@ type thrKBRow struct {
 func NewThreads(h Host) *Threads {
 	v := &Threads{base: newBase(h), cards: map[string]*thrCard{}, read: map[string]string{}, sizes: map[int]int{},
 		kbRows: map[string]thrKBRow{}, marks: map[string]string{}}
+	v.viewCtx = expandable.ViewThreads // their previews' expandables (expander.go)
 	v.list.Axis = layout.Vertical
 	v.kb = newVKList(&v.list)
 	v.kb.onFocus = v.kbFocus
@@ -1620,6 +1625,7 @@ func (v *Threads) newLine(gtx C, w int, key string, ghost bool) {
 // after it, 15px/22px body. Hover paints #f8f8f8 (the hover overlay in
 // dark mode).
 func (v *Threads) msg(gtx C, s *thrMsg, m *core.Message, top unit.Dp) D {
+	s.time.Begin() // a time this frame doesn't draw holds no hover
 	hv := &s.hv
 	hovered := hv.Update(gtx.Source)
 	menu := false // opened once the body laid out: it may be the body's (content_menu.go)
@@ -1633,7 +1639,19 @@ func (v *Threads) msg(gtx C, s *thrMsg, m *core.Message, top unit.Dp) D {
 		}
 	}
 	if menu {
-		defer v.messageMenu(gtx, *m)
+		defer func() {
+			if ph, ok := v.h.(popups.Host); ok && s.time.Hovered() {
+				// the time is an <a> to the message's permalink: the
+				// shell's link menu
+				var at image.Point
+				if pp, ok := v.h.(interface{ PointerPos() image.Point }); ok {
+					at = pp.PointerPos()
+				}
+				ph.ShowOverlay(popups.TimeLinkMenu(ph, at, m.Channel, m.TS, m.ThreadTS))
+				return
+			}
+			v.messageMenu(gtx, *m)
+		}()
 	}
 	name, av := v.authorOf(m)
 	stamp, next := thrTime(tsTime(m.TS), gtx.Now)
@@ -1952,11 +1970,30 @@ func (s *thrMsg) line(gtx C, st slackc.Styled, name, stamp string) D {
 		hgap(7),
 		layout.Rigid(func(gtx C) D {
 			if stamp == "" {
+				s.time.Skip()
 				return D{}
 			}
-			return v.para(gtx, 12, 17.6, wReg, v.meta(), 1, stamp)
+			d := v.para(gtx, 12, 17.6, wReg, v.meta(), 1, stamp)
+			s.timeLink(gtx, d)
+			return d
 		}),
 	)
+}
+
+// timeLink makes the time laid out at the current offset (d) the link
+// to s's message: the hand cursor, the underline, the full date's
+// tooltip, handleTimestampClick on a click (popups.TimeLink).
+func (s *thrMsg) timeLink(gtx C, d D) {
+	v, m := s.v, s.m
+	if m == nil {
+		return
+	}
+	tip := func() string { return richview.FullTimestampSeconds(m.TS, gtx.Now) }
+	if c := s.time.Layout(gtx, v.th, d.Size, d.Size.Y-d.Baseline, v.meta(), tip); c.Clicked {
+		if ph, ok := v.h.(popups.Host); ok {
+			popups.OpenMessageTime(ph, m.Channel, m.TS, m.ThreadTS, c.Cmd)
+		}
+	}
 }
 
 // ---- keyboard (ThreadsView over the virtual list) ----
@@ -2112,6 +2149,13 @@ func (v *Threads) typeInto(gtx C, active, text string) {
 		v.kb.scrollTo(footer)
 	}
 	gtx.Execute(op.InvalidateCmd{})
+}
+
+// FocusList gives the threads list the key focus at its next draw
+// (onViewClosed: a thread opened from it, with →, closed again).
+func (v *Threads) FocusList() {
+	v.kb.focusIt = true
+	v.h.Invalidate()
 }
 
 // thrPrintable is isPrintableKeyEvent (client-boot 3NzO: e.key is one

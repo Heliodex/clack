@@ -53,6 +53,7 @@ type tooltipState struct {
 	org   origin
 	since time.Time
 	on    bool
+	gen   uint64 // the TooltipManager generation the hover began in (theme.HideTooltips)
 }
 
 // tooltip: tip (string or element), position (top default; Slack's
@@ -96,7 +97,10 @@ func (st *tooltipState) show(gtx layout.Context, h *slackc.Host, sz image.Point,
 	}
 	if !st.on {
 		st.on = true
-		st.since = gtx.Now
+		st.since, st.gen = gtx.Now, theme.TipGen()
+	}
+	if st.gen != theme.TipGen() { // hidden (Escape, a menu or modal) until the pointer leaves
+		return
 	}
 	if wait := st.since.Add(opt.delay); gtx.Now.Before(wait) {
 		gtx.Execute(op.InvalidateCmd{At: wait})
@@ -307,10 +311,9 @@ func confirmationModal(gtx layout.Context, h *slackc.Host) layout.Dimensions {
 			focus = nil
 		}
 		st.m = popups.NewModal(ph, popups.ModalOpts{
-			Title: title,
 			// Slack's ConfirmationModal titles are ModalTitleBar's h1 in
 			// .c-sk-modal_title_bar__text, which wraps (client-boot Fj8r, H4iZ)
-			TitleWrap: true,
+			Title:     title,
 			Buttons:   btns,
 			AutoFocus: focus,
 			OnClose:   func() { st.h.Call("onClose") },
@@ -338,6 +341,9 @@ func confirmationModal(gtx layout.Context, h *slackc.Host) layout.Dimensions {
 
 func init() {
 	add(tooltip, "Tooltip")
+	// Slack's BaseTooltip clones its child (data-sk="tooltip_parent") and
+	// adds a hidden span beside it: no element of its own
+	noElement = append(noElement, "Tooltip")
 	add(popover, "Popover")
 	add(confirmationModal, "ConfirmationModal")
 }

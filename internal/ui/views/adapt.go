@@ -20,6 +20,7 @@ import (
 	"github.com/some-du6e/clack/internal/richtext"
 	"github.com/some-du6e/clack/internal/ui/icons"
 	"github.com/some-du6e/clack/internal/ui/openurl"
+	"github.com/some-du6e/clack/internal/ui/popups"
 	"github.com/some-du6e/clack/internal/ui/richview"
 )
 
@@ -354,6 +355,8 @@ type richEntry struct {
 	at  time.Time // the frame it was laid out in last (gtx.Now)
 	// ctx sees the context presses on the body (content_menu.go)
 	ctx bodyTag
+	// hand is the body's hand over it in a clickable row (handBody)
+	hand bodyTag
 }
 
 // richCache keeps one richview.View per message for a view.
@@ -395,7 +398,7 @@ func (b *base) msgBodyLive(gtx C, m *core.Message, compact, muted bool, maxLines
 	// starred_message block contexts: long sections truncate.
 	// "(edited)": shouldDisplayAsEdited (none on an app's message)
 	o := richview.Options{Edited: m.DisplaysEdited(), Compact: compact, Muted: m.System, Secondary: muted && !m.System,
-		Channel: m.Channel, TS: m.TS, Truncate: true}
+		Channel: m.Channel, TS: m.TS, Truncate: true, ViewContext: b.viewCtx, Sender: m.User}
 	if live {
 		o.Elements = b.liveElements(m)
 		o.Media = b.mediaFor(orig) // a lone video plays in place (media.go)
@@ -427,6 +430,7 @@ func (b *base) richDoc(gtx C, key, ver string, doc richtext.Doc, o richview.Opti
 		rec := op.Record(gtx.Ops)
 		d := e.v.Layout(gtx, b.style(), hostHandler{b.h})
 		bodyParent(gtx, &e.ctx, d.Size, rec.Stop())
+		b.handOver(gtx, e, d.Size)
 		return d
 	}
 	lh := 22
@@ -445,6 +449,7 @@ func (b *base) richDoc(gtx C, key, ver string, doc richtext.Doc, o richview.Opti
 		}
 	}
 	bodyParent(gtx, &e.ctx, d.Size, call) // clipped to the lines shown
+	b.handOver(gtx, e, d.Size)
 	return d
 }
 
@@ -493,14 +498,97 @@ func (hh hostHandler) OpenUsergroup(id string, at image.Point) {
 	}
 }
 func (hh hostHandler) OpenImage(img richtext.Image) { hh.h.OpenLightbox(img, core.Message{}) }
+
+// DownloadImageFile is an image's AttachmentImageActions Download: the
+// image's Slack file.
+func (hh hostHandler) DownloadImageFile(f *richtext.File) {
+	if ph, ok := hh.h.(popups.Host); ok && f != nil {
+		popups.DownloadFile(ph, f)
+	}
+}
+
+// ImageMenu is an image's AttachmentImageActions More actions: Copy
+// link, Hide image.
+func (hh hostHandler) ImageMenu(href, key string, btn image.Rectangle, closed func()) {
+	if ph, ok := hh.h.(popups.Host); ok {
+		ph.ShowOverlay(popups.NewImageActionsMenu(ph, popups.ActionAnchor(btn, false), href, key, closed))
+	} else if closed != nil {
+		closed()
+	}
+}
+
+// The image hover group's Download and More actions: without these a
+// view's images would lose them with no test going red.
+var (
+	_ richview.ImageDownloadHandler = hostHandler{}
+	_ richview.ImageMenuHandler     = hostHandler{}
+)
+
+// ChartAction is a data_visualization block's More actions: its menu.
+func (hh hostHandler) ChartAction(dv *richtext.DataViz, btn image.Rectangle, window bool) {
+	if ph, ok := hh.h.(popups.Host); ok {
+		if mn := popups.NewChartMenu(ph, popups.ActionAnchor(btn, window), dv); mn != nil {
+			ph.ShowOverlay(mn)
+		}
+	}
+}
+
+// ContactCardAction is a contact card's action.
+func (hh hostHandler) ContactCardAction(act string, c *richtext.ContactCard, _ image.Rectangle, _ bool) {
+	if ph, ok := hh.h.(popups.Host); ok {
+		popups.ContactCardAction(ph, act, c)
+	}
+}
+
+// SharePromptSend is a share_prompt's Send to {agentName}.
+func (hh hostHandler) SharePromptSend(p *richtext.SharePrompt) {
+	if ph, ok := hh.h.(popups.Host); ok {
+		popups.SharePromptSend(ph, p)
+	}
+}
+
+// EventAction is an event card's action.
+func (hh hostHandler) EventAction(act string, ev *richtext.Event, ch, ts string, btn image.Rectangle, window bool) {
+	if ph, ok := hh.h.(popups.Host); ok {
+		popups.EventAction(ph, act, ev, ch, ts, popups.ActionAnchor(btn, window))
+	}
+}
+
+// TimelineSources is a timeline section's "(Sources)": its sources modal.
+func (hh hostHandler) TimelineSources(sec *richtext.TimelineSection, _ image.Rectangle) {
+	if ph, ok := hh.h.(popups.Host); ok {
+		popups.OpenTimelineSources(ph, sec)
+	}
+}
+
+// DataTableAction is a data_table's header button or column header.
+func (hh hostHandler) DataTableAction(act string, c *richview.TableControl, btn image.Rectangle) {
+	if ph, ok := hh.h.(popups.Host); ok {
+		popups.DataTableAction(ph, act, c, popups.ActionAnchor(btn, c.Window))
+	}
+}
 func (hh hostHandler) OpenFile(f *richtext.File) {
 	if f != nil && f.Thumb != nil && f.IsImage {
 		hh.h.OpenLightbox(*f.Thumb, core.Message{})
 		return
 	}
-	if f != nil {
-		openFile(hh.h, fileFromRich(f)) // files.go
+	if f == nil {
+		return
 	}
+	it := fileFromRich(f)
+	if it.isCanvas() || it.isList() || (it.isImage() && it.URL != "") {
+		openFile(hh.h, it) // files.go: the canvas, list and image viewers
+		return
+	}
+	// a message's file (FILE_ATTACHED_TO_MESSAGE): handleFileContainerClick
+	// as the message list has it (popups.OpenFileCard): a hosted .exe or
+	// zip downloads in the app, never in the browser
+	ph, _ := hh.h.(popups.Host)
+	popups.OpenFileCardWith(f, func(u string) { hh.follow(u, false) }, func(f *richtext.File) {
+		if ph != nil {
+			popups.DownloadFile(ph, f)
+		}
+	}, func(f *richtext.File) bool { return ph != nil && popups.ViewFile(ph, f) })
 }
 
 // Button is a click on a Block Kit element richview drew itself: only a

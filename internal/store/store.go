@@ -150,6 +150,9 @@ type Store struct {
 	bots        map[string]BotInfo
 	// botsGone are bot ids nothing returned (PutNonexistentBots)
 	botsGone map[string]bool
+	// hits are the channels lists and searches answered (PutChannelHit),
+	// kept apart from ext
+	hits map[string]*slack.Conversation
 
 	// userSeen is when each user was last fetched (unix seconds; from the
 	// disk cache for users it restored): what SaveCache keeps.
@@ -182,6 +185,15 @@ type Store struct {
 	// emojiPartial: the emoji map is the boot data's few only
 	emojiPartial atomic.Bool
 
+	// memberHit is told of every lookup that found a member the store
+	// holds and every TouchMember of one (SetMemberHit)
+	memberHit atomic.Pointer[func(id string)]
+	// avatarAlts is each stored member's 72px picture → their 192px and
+	// 512px ones (AvatarAt)
+	avatarMu   sync.RWMutex
+	avatarAlts map[string][2]string
+	avatarKey  map[string]string // member id → their 72px picture (avatarAlts' key)
+	avatarRefs map[string]int    // members per key (Slack's default avatars are shared)
 	missMu     sync.Mutex
 	missSeen   map[string]bool
 	missing    []string // "c"+id | "b"+id
@@ -670,10 +682,40 @@ func (s *Store) PutUsers(us []slack.User) {
 		s.userSeen[u.ID] = now
 		s.storedLocked(u.ID)
 	}
+	team := s.TeamID
 	s.mu.Unlock()
+	s.noteAvatars(team, us)
 	if len(us) > 0 {
 		s.gen.Add(1)
 	}
+}
+
+// PutUserNotOlder is PutUsers for one member, unless the copy the store
+// holds has a later updated stamp (a user_change that landed while an
+// older answer was out): decided under the store's lock, so nothing
+// stored in between is overwritten. It reports whether u was stored.
+func (s *Store) PutUserNotOlder(u slack.User) bool {
+	now := time.Now().Unix()
+	s.mu.Lock()
+	old, had := s.Users[u.ID]
+	if had && old != nil && old.Updated > u.Updated {
+		s.mu.Unlock()
+		return false
+	}
+	if s.userSeen == nil {
+		s.userSeen = map[string]int64{}
+	}
+	if had && old != nil && old.Presence != "" {
+		u.Presence = old.Presence
+	}
+	s.Users[u.ID] = &u
+	s.userSeen[u.ID] = now
+	s.storedLocked(u.ID)
+	team := s.TeamID
+	s.mu.Unlock()
+	s.noteAvatars(team, []slack.User{u})
+	s.gen.Add(1)
+	return true
 }
 
 // putUserPtrs is PutUsers for users the store may keep as they are (the
@@ -694,7 +736,16 @@ func (s *Store) putUserPtrs(us []*slack.User, seen map[string]int64) {
 		}
 		s.storedLocked(u.ID)
 	}
+	team := s.TeamID
 	s.mu.Unlock()
+	s.avatarMu.Lock()
+	if s.avatarAlts == nil {
+		s.avatarAlts = map[string][2]string{}
+	}
+	for _, u := range us {
+		s.noteAvatarLocked(team, u)
+	}
+	s.avatarMu.Unlock()
 	if len(us) > 0 {
 		s.gen.Add(1)
 	}
@@ -718,7 +769,116 @@ func (s *Store) User(id string) (*slack.User, bool) {
 	u, known := s.lookupLocked(id, now)
 	s.mu.RUnlock()
 	s.afterLookup(id, known)
+	if u != nil {
+		s.noteMemberHit(id)
+	}
 	return u, u != nil
+}
+
+// noteAvatars records members' larger pictures under their 72px one.
+func (s *Store) noteAvatars(team string, us []slack.User) {
+	if len(us) == 0 {
+		return
+	}
+	s.avatarMu.Lock()
+	defer s.avatarMu.Unlock()
+	if s.avatarAlts == nil {
+		s.avatarAlts = map[string][2]string{}
+	}
+	for i := range us {
+		s.noteAvatarLocked(team, &us[i])
+	}
+}
+
+func (s *Store) noteAvatarLocked(team string, u *slack.User) {
+	k := AvatarURL(u, 72, team)
+	if s.avatarKey == nil {
+		s.avatarKey = map[string]string{}
+	}
+	if s.avatarRefs == nil {
+		s.avatarRefs = map[string]int{}
+	}
+	a := [2]string{AvatarURL(u, 192, team), AvatarURL(u, 512, team)}
+	if old, ok := s.avatarKey[u.ID]; ok {
+		if old == k {
+			s.avatarAlts[k] = a // the same picture (its larger sizes as now)
+			return
+		}
+		s.unrefAvatarLocked(u.ID, old) // their previous picture
+	}
+	if k == "" {
+		return
+	}
+	if a[0] != k || a[1] != k {
+		s.avatarAlts[k] = a
+		s.avatarKey[u.ID] = k
+		s.avatarRefs[k]++
+	}
+}
+
+func (s *Store) unrefAvatarLocked(id, k string) {
+	delete(s.avatarKey, id)
+	if s.avatarRefs[k]--; s.avatarRefs[k] <= 0 {
+		delete(s.avatarRefs, k)
+		delete(s.avatarAlts, k)
+	}
+}
+
+// forgetAvatars drops members' pictures from avatarAlts (the members
+// pass let them go): it holds only stored members'.
+func (s *Store) forgetAvatars(ids []string) {
+	s.avatarMu.Lock()
+	defer s.avatarMu.Unlock()
+	for _, id := range ids {
+		if k, ok := s.avatarKey[id]; ok {
+			s.unrefAvatarLocked(id, k)
+		}
+	}
+}
+
+// AvatarAt is the picture to draw for url, a member's 72px avatar, in a
+// box px device pixels across: Slack's getMemberProfileImage picks the
+// image_* for the box's size (and its 2x for the screen), so the 192px
+// one past 72 pixels and the 512px one past 192, never a smaller picture
+// scaled up where a larger exists (HiDPI screens, the inspect tool's
+// capture). A URL that isn't a stored member's comes back as it is.
+func (s *Store) AvatarAt(url string, px int) string {
+	if px <= 72 || url == "" {
+		return url
+	}
+	s.avatarMu.RLock()
+	a, ok := s.avatarAlts[url]
+	s.avatarMu.RUnlock()
+	if !ok {
+		return url
+	}
+	if px > 192 && a[1] != "" {
+		return a[1]
+	}
+	if a[0] != "" {
+		return a[0]
+	}
+	return url
+}
+
+// SetMemberHit sets what every getMemberById that finds a member is
+// told, after the store's lock is let go: a lookup hit (User) and a view's
+// TouchMember of a member the store holds. Core's member freshness
+// (Slack's maybeRefetch from getMemberById, core/member_fresh.go) checks
+// there whether the member is due to be fetched again. f must be cheap:
+// rows touch their senders on every frame they draw.
+func (s *Store) SetMemberHit(f func(id string)) {
+	if f == nil {
+		s.memberHit.Store(nil)
+		return
+	}
+	s.memberHit.Store(&f)
+}
+
+func (s *Store) noteMemberHit(id string) {
+	if f := s.memberHit.Load(); f != nil {
+		(*f)(id)
+	}
 }
 
 // RawUser is getRawMemberById: the member if the store holds it, without
@@ -1257,6 +1417,59 @@ func (s *Store) ExtConv(id string) (*slack.Conversation, bool) {
 	defer s.mu.RUnlock()
 	c, ok := s.ext[id]
 	return c, ok
+}
+
+// PutChannelHit remembers c, a channel a list or a search answered (the
+// composer's # list, the search popover and its Channels tab, the channel
+// directory, Block Kit channel menus), as Slack's getRemoteChannels
+// upserts its hits into its channels store: the channel /open, /join and
+// /msg find (getChannelById) though the viewer isn't in it. A hit is a
+// partial copy (no connected teams, no is_ext_shared), so it is kept apart
+// from what Conv and ExtConv answer: a channel opened from a list is still
+// read with conversations.info, its description, Slack Connect teams and
+// topic with it. A later hit replaces an earlier one, keeping its
+// workspace when the new hit names none (the directory's carry none).
+func (s *Store) PutChannelHit(c slack.Conversation) {
+	if c.ID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hits == nil {
+		s.hits = map[string]*slack.Conversation{}
+	}
+	if old, ok := s.hits[c.ID]; ok && c.ContextTeamID == "" {
+		c.ContextTeamID = old.ContextTeamID
+	}
+	s.hits[c.ID] = &c
+}
+
+// ChannelHit returns the copy PutChannelHit kept for id.
+func (s *Store) ChannelHit(id string) (*slack.Conversation, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.hits[id]
+	return c, ok
+}
+
+// ConnectedTeam reports whether team is a connected team
+// (connected_team_ids) of a conversation the store holds, in the sidebar
+// or out of it: Slack's externalTeamIds, which setConnectedTeamIds fills
+// from every channel it stores (j08h addExternalTeamId).
+func (s *Store) ConnectedTeam(team string) bool {
+	if team == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, m := range []map[string]*slack.Conversation{s.Convs, s.ext} {
+		for _, c := range m {
+			if c != nil && slices.Contains(c.ConnectedTeamIDs, team) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ConvJSON is the conversation the store holds for id, a sidebar one or
@@ -2063,8 +2276,11 @@ func (s *Store) NoteMessage(ch string, m *slack.Message, mentionsSelf bool) slac
 		e.Latest = m.TS
 	}
 	self := s.Self.ID
-	if m.User == self && self != "" {
-		// Our own message (from any client) reads the conversation.
+	invited := (m.Subtype == "channel_join" || m.Subtype == "group_join") && m.Inviter != ""
+	if m.User == self && self != "" && m.WorkflowID == "" && !invited {
+		// Our own message (from any client) reads the conversation; a
+		// workflow's post as us doesn't, nor our join when someone added
+		// us (canCountAsUnreadForCurrentUser's isInviteForCurrentUser).
 		e.LastRead, e.HasUnreads, e.MentionCount = m.TS, false, 0
 		return *e
 	}
@@ -2076,6 +2292,31 @@ func (s *Store) NoteMessage(ch string, m *slack.Message, mentionsSelf bool) slac
 		e.MentionCount++
 	}
 	return *e
+}
+
+// NoteHeard is NoteMessage for a message that doesn't count as unread for
+// the viewer (core's canCountAsUnreadForCurrentUser: a join, a huddle's
+// post): the conversation's latest and the journal move, its unread state
+// doesn't.
+func (s *Store) NoteHeard(ch string, m *slack.Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.Counts[ch]
+	if !ok {
+		e = &slack.CountEntry{ID: ch}
+		s.Counts[ch] = e
+	}
+	s.noteMessageLocked(ch)
+	if e.Latest == "" || TSLess(e.Latest, m.TS) {
+		e.Latest = m.TS
+	}
+}
+
+// IsMuted reports whether conversation ch is muted.
+func (s *Store) IsMuted(ch string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.Muted[ch]
 }
 
 // countsAsDMLocked reports whether NoteMessage counts every message from

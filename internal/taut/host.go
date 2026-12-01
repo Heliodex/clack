@@ -82,6 +82,16 @@ func (t *Taut) installHost(r *runtime) {
 		return nil, nil
 	})
 	sync("injecting", func(a []json.RawMessage) (any, error) { return nil, nil })
+	// what the patches took out of the channelHistory keys the lists show
+	// (history.go)
+	sync("historyHidden", func(a []json.RawMessage) (any, error) {
+		var changed map[string][]string
+		var call float64
+		jsonArg(a, 0, &changed)
+		jsonArg(a, 1, &call)
+		t.ui.history.tell(t, changed, uint64(call))
+		return nil, nil
+	})
 	// the groups the plugins' patches of the experiments slice force (experiments.go)
 	sync("experiments", func(a []json.RawMessage) (any, error) {
 		var forced map[string]*string
@@ -251,6 +261,38 @@ func (t *Taut) installHost(r *runtime) {
 	})
 	async("messageMetadata", func(ctx context.Context, a []json.RawMessage) (any, error) {
 		return t.messageMetadata(ctx, strArg(a, 0), strArg(a, 1))
+	})
+	// Slack's flannel query (05_slack.js query): its key in the queue,
+	// teamId, method, args; flannelCancel stops one the queue aborted
+	async("flannel", func(ctx context.Context, a []json.RawMessage) (any, error) {
+		var key int64
+		jsonArg(a, 0, &key)
+		var args json.RawMessage
+		if len(a) > 3 {
+			args = a[3]
+		}
+		return t.flannel(ctx, key, strArg(a, 1), strArg(a, 2), args)
+	})
+	// Slack's sound playback couldn't play a sound PlaySound asked for
+	sync("soundFailed", func(a []json.RawMessage) (any, error) {
+		if f := t.opts.SoundFailed; f != nil {
+			go f(strArg(a, 0))
+		}
+		return nil, nil
+	})
+	sync("flannelCancel", func(a []json.RawMessage) (any, error) {
+		var key int64
+		jsonArg(a, 0, &key)
+		t.cancelFlannel(key)
+		return nil, nil
+	})
+	// the presence manager's getPresenceSubscriptionByTeamId: Clack's
+	// presence set with its counts, null for another team
+	sync("presenceSubscription", func(a []json.RawMessage) (any, error) {
+		if m := t.app.PresenceSubscriptionOf(strArg(a, 0)); m != nil {
+			return m, nil
+		}
+		return nil, nil
 	})
 
 	// ---- time ----

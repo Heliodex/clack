@@ -206,7 +206,7 @@ func (hb *hub) loadThreadSlice(ctx context.Context, m *model) {
 	m.loadSeq = seq
 	m.loading = false
 	if m.th.gen != gen {
-		m.live, m.livePlace, m.liveReact = nil, nil, nil
+		m.live, m.livePlace, m.liveReact, m.liveReplace = nil, nil, nil, nil
 		m.rev++
 		m.mu.Unlock()
 		return
@@ -411,7 +411,7 @@ func (hb *hub) moveThreadStart(m *model, ts string, picked bool) bool {
 	sl := hb.app.ThreadSliceAt(m.ch, m.threadTS, ts)
 	m.mu.Lock()
 	if m.th.gen == gen {
-		m.live, m.livePlace, m.liveReact = nil, nil, nil
+		m.live, m.livePlace, m.liveReact, m.liveReplace = nil, nil, nil, nil
 		if sl.Empty() {
 			m.msgs = nil
 			m.loaded, m.hasMore = false, false
@@ -496,7 +496,7 @@ func CloseThread(app *core.App, ch, thread string, unmount bool) {
 		m.msgs = nil
 		m.loaded, m.hasMore = false, false
 		m.fetched = time.Time{}
-		m.live, m.livePlace, m.liveReact = nil, nil, nil
+		m.live, m.livePlace, m.liveReact, m.liveReplace = nil, nil, nil, nil
 		m.th = threadState{start: start, root: m.th.root, gen: m.th.gen + 1}
 		m.rev++
 	} else {
@@ -519,9 +519,22 @@ func CloseThread(app *core.App, ch, thread string, unmount bool) {
 			s.positioned = false
 			s.thr = threadRead{}
 			s.pendingJump = ""
+			s.kb.inputWant = false // End's jumpToReplyCallback goes with the list
 			s.place = jumpPlace{}
 			s.snap.rev = 0
 			s.tl = threadList{}
+			// a jump's flash (the thread metadata's highlightTs): the
+			// pane's unmount clears it with the startTs (clearStartTs), and
+			// a row that drew it ends it as the list lets the row go
+			// (MessageBackground.componentWillUnmount: clearHighlight); one
+			// no row drew yet stays, and flashes from the start as the next
+			// list places its row (componentDidMount: startHighlightTimer)
+			switch {
+			case unmount || s.hlSeen:
+				s.highlight, s.hlSeen, s.hlRestart = "", false, false
+			case s.highlight != "":
+				s.hlRestart = true
+			}
 		}
 	}
 }

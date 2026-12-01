@@ -16,6 +16,7 @@ package richtext
 // displayed.").
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -49,6 +50,13 @@ func init() {
 		messageRenderables[t] = true
 	}
 }
+
+// Renderable reports whether Slack's client has a renderable for block
+// type t. Modals and App Home look types up in the same list
+// (ViewBlocks' and AppHomeBlocks' SUIProvider, boot-shared WSwB, 0IXH).
+// A block of any other type draws its fallback, or else the
+// UnsupportedBlockFallback card.
+func Renderable(t string) bool { return messageRenderables[t] }
 
 // maxFallbackDepth bounds a chain of fallbacks inside fallbacks (Slack's
 // recursion has none; a hostile payload shouldn't take the stack).
@@ -154,7 +162,14 @@ func (c *builder) children(bs []bk, callout bool) []Block {
 // (the per-block "This content could not be displayed.").
 func decodeBlock(raw json.RawMessage) bk {
 	var b bk
-	if json.Unmarshal(raw, &b) != nil {
+	err := json.Unmarshal(raw, &b)
+	if err == nil && !ownKeysType(b.Type) {
+		return b
+	}
+	if d, ok := ownKeysBlock(raw); ok {
+		return d
+	}
+	if err != nil {
 		return bk{Type: badBlock}
 	}
 	return b
@@ -272,7 +287,7 @@ func expandCondition(raw json.RawMessage, team, enterprise string) (blocks []jso
 // case (or its default, or nothing), the rest stay. raw comes back as it
 // was when it has no condition block.
 func ExpandConditions(raw json.RawMessage, team, enterprise string) json.RawMessage {
-	if len(raw) == 0 || !strings.Contains(string(raw), `"condition"`) {
+	if len(raw) == 0 || !bytes.Contains(raw, []byte(`"condition"`)) {
 		return raw
 	}
 	var parts []json.RawMessage
@@ -311,7 +326,7 @@ func (c *builder) teamIDs() (team, enterprise string) {
 // condition blocks expanded, as InteractiveBlocks and ReadonlyBlocks do
 // before drawing. Fallback payloads skip that step, like resolveFallback.
 func (c *builder) expanded(raw json.RawMessage) json.RawMessage {
-	if !strings.Contains(string(raw), `"condition"`) {
+	if !bytes.Contains(raw, []byte(`"condition"`)) {
 		return raw
 	}
 	team, ent := c.teamIDs()
